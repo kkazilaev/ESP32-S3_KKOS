@@ -1,203 +1,103 @@
+[English](README.md) | [Русский](README.ru.md)
+
 # ESP32-S3_KKOS
 
-> ## ⚠️ Прошивка предназначена ТОЛЬКО для чипа ESP32-S3
->
-> Она **не запустится** на обычном ESP32, ESP32-C3, ESP32-C6 и ESP8266.
-> Плата, для которой собрана прошивка: **ESP32-S3-N16R8** (16 МБ flash,
-> 8 МБ OPI PSRAM). Перед прошивкой проверьте надпись на модуле.
+This firmware works only on ESP32-S3. It does not run on ESP32, ESP32-C3, ESP32-C6 or ESP8266.
 
-Небольшая прошивка с меню на OLED-экране: приём и передача Sub-GHz,
-диагностика Wi-Fi, инструменты Bluetooth LE, управление RGB-светодиодом и
-общие настройки. Интерфейс английский, но русские названия Wi-Fi сетей и
-Bluetooth-устройств автоматически переводятся в латиницу.
+Author: kkazilaev. Co-authors: DeepSeek (code) and partly Gemini (architecture and prompts).
 
-## Авторы
+## Features
 
-| Роль | Автор |
+- Sub-Ghz with CC1101: receive, transmit, frequency selection and saved slots.
+- WiFi: access point scanner, channel analyzer, RSSI radar, hidden SSID finder, packet monitor and client tools.
+- Bluetooth LE: scanner, tracker radar, vendor monitor, GATT explorer, beacon reader and test tools.
+- LED Control: built-in RGB LED on GPIO 48.
+- Settings on `D`: Powerbank Keep-Alive and About.
+- Cyrillic to Latin transliteration for Russian WiFi and Bluetooth names.
+
+## Wiring
+
+CC1101 must be powered from 3.3 V only.
+
+| Module | Signal | ESP32-S3 |
+|---|---|---|
+| CC1101 | SCK | GPIO 12 |
+| CC1101 | MISO | GPIO 13 |
+| CC1101 | MOSI | GPIO 11 |
+| CC1101 | CSN | GPIO 10 |
+| CC1101 | GDO0 | GPIO 4 |
+| CC1101 | VCC | 3.3V |
+| CC1101 | GND | GND |
+| OLED SSD1306 128x64, I2C 0x3C | SDA | GPIO 8 |
+| OLED SSD1306 128x64, I2C 0x3C | SCL | GPIO 9 |
+| OLED SSD1306 128x64, I2C 0x3C | VDD | 3.3V |
+| OLED SSD1306 128x64, I2C 0x3C | GND | GND |
+| Keypad 4x4 | R1..R4 | GPIO 15, 16, 17, 18 |
+| Keypad 4x4 | C1..C4 | GPIO 1, 2, 38, 39 |
+| RGB LED | Data | GPIO 48 |
+
+## Keypad 4x4
+
+The order below matches the `rowPins`, `colPins` and `keys` arrays in `ESP32_KKOS.ino`.
+
+```text
+     C1   C2   C3   C4
+R1 [ 1 ] [ 2 ] [ 3 ] [ A ]
+R2 [ 4 ] [ 5 ] [ 6 ] [ B ]
+R3 [ 7 ] [ 8 ] [ 9 ] [ C ]
+R4 [ * ] [ 0 ] [ # ] [ D ]
+
+Pins on board (left to right): R4 R3 R2 R1 C1 C2 C3 C4
+GPIO on ESP32-S3:              18 17 16 15  1  2 38 39
+```
+
+| Key | Row + column | GPIO |
+|---|---|---|
+| 1 | R1 + C1 | GPIO 15 + GPIO 1 |
+| 2 | R1 + C2 | GPIO 15 + GPIO 2 |
+| 3 | R1 + C3 | GPIO 15 + GPIO 38 |
+| A | R1 + C4 | GPIO 15 + GPIO 39 |
+| 4 | R2 + C1 | GPIO 16 + GPIO 1 |
+| 5 | R2 + C2 | GPIO 16 + GPIO 2 |
+| 6 | R2 + C3 | GPIO 16 + GPIO 38 |
+| B | R2 + C4 | GPIO 16 + GPIO 39 |
+| 7 | R3 + C1 | GPIO 17 + GPIO 1 |
+| 8 | R3 + C2 | GPIO 17 + GPIO 2 |
+| 9 | R3 + C3 | GPIO 17 + GPIO 38 |
+| C | R3 + C4 | GPIO 17 + GPIO 39 |
+| * | R4 + C1 | GPIO 18 + GPIO 1 |
+| 0 | R4 + C2 | GPIO 18 + GPIO 2 |
+| # | R4 + C3 | GPIO 18 + GPIO 38 |
+| D | R4 + C4 | GPIO 18 + GPIO 39 |
+
+## Buttons
+
+| Key | Action |
 |---|---|
-| Первоначальный автор и владелец проекта | **kkazilaev** |
-| Соавтор: основная генерация и доработка кода | **DeepSeek** |
-| Соавтор: архитектура, идеи и подготовка промптов | **Gemini** (частично) |
+| A | Move up in a list. |
+| B | Move down in a list. |
+| # | Confirm or start. |
+| C | Toggle. |
+| * | Back or exit. |
+| D | Open settings from any screen. |
+| 1..9 | Go to items 1..9. Press the same digit again to start the item. In Sub-Ghz, the digits send saved slots. |
+| 0 | Works like the other digits, but as item 10, not 0. |
 
-## Что умеет прошивка
+## Flashing
 
-- **Sub-Ghz (CC1101)** — приём и передача радиокодов на 315.00 / 433.92 /
-  868.35 МГц, просмотр кода в десятичном и шестнадцатеричном виде, RSSI,
-  сохранение кодов в 10 ячеек памяти (NVS).
-- **WiFi диагностика** — сканер точек доступа, анализ каналов, радар уровня
-  сигнала, поиск скрытых сетей, сниффер проб, монитор пакетов, детектор
-  deauth/disassoc, а также тестовые инструменты для собственных сетей
-  (deauth, jammer, beacon spam) и список клиентов своей точки доступа.
-- **Bluetooth (BLE)** — сканер, радар трекеров, монитор производителей,
-  GATT Explorer, чтение маяков (iBeacon / Eddystone / BTHome / ATC) и
-  тестовые BLE-инструменты для лабораторных экспериментов.
-- **LED Control** — встроенный RGB-светодиод: выключен, ровный цвет,
-  «дыхание», радуга, стробоскоп и режим «полиция». Цвет и яркость
-  запоминаются.
-- **Глобальные настройки по кнопке `D`** — открываются с любого экрана.
-  Внутри: **Powerbank Keep-Alive** (короткий импульс подсветки, чтобы
-  повербанк не засыпал) и раздел **About** (версия, кодовое имя, дата сборки,
-  чип).
-- **Транслитерация кириллицы в латиницу** — `Дом` → `Dom`,
-  `Роутер` → `Router`, `Теле2` → `Tele2`. Русские SSID и BLE-имена
-  отображаются читаемо, без искажённых символов. Остальные не-ASCII символы
-  заменяются на `?`.
+Files and addresses for Espressif Flash Download Tool:
 
-## Распиновка и подключение
-
-### CC1101 (Sub-GHz, SPI)
-
-> ⚠️ **Питание CC1101 — строго 3.3 В.** Не подключайте модуль к 5 В:
-> это выведет его из строя.
-
-| CC1101 | ESP32-S3 |
-|---|---|
-| SCK | GPIO 12 |
-| MISO | GPIO 13 |
-| MOSI | GPIO 11 |
-| CSN (CS) | GPIO 10 |
-| GDO0 | GPIO 4 |
-| VCC | **3.3V** |
-| GND | GND |
-
-### OLED SSD1306 128x64 (I2C, адрес 0x3C)
-
-| OLED | ESP32-S3 |
-|---|---|
-| SDA | GPIO 8 |
-| SCL | GPIO 9 |
-| VDD | 3.3V |
-| GND | GND |
-
-### Клавиатура 4x4 (матрица)
-
-| Линии | ESP32-S3 |
-|---|---|
-| Строки R1..R4 | GPIO 15, 16, 17, 18 |
-| Столбцы C1..C4 | GPIO 1, 2, 38, 39 |
-
-### Встроенный RGB-светодиод
-
-| Светодиод | ESP32-S3 |
-|---|---|
-| RGB (WS2812) | GPIO 48 |
-
-## Как работает клавиатура 4x4
-
-Клавиатура — обычная матрица 4x4. Прошивка сама опрашивает строки и
-столбцы, поэтому в коде не нужно вручную читать отдельные пины.
-
-| Клавиша | Что делает |
-|---|---|
-| `A` | Вверх по списку / предыдущий пункт |
-| `B` | Вниз по списку / следующий пункт |
-| `#` | Подтвердить, открыть, запустить, переключить |
-| `*` | Назад / выход в главное меню |
-| `D` | Настройки (`KKOS SETTINGS`) из любого места |
-| `1..9` | Одиночное нажатие — поставить курсор на пункт 1..9; повторное нажатие той же цифры — сразу запустить этот пункт |
-| `0` | Пункт 10; повторное нажатие — запуск |
-| `0..9` в Sub-Ghz | Отправить код, сохранённый в соответствующей ячейке (слот 0..9) |
-
-Дополнительно в разделе **Sub-Ghz**: `A` — приём кодов, `B` — RSSI-сканер,
-`C` — выбор частоты, `#` во время приёма — сохранить код в слот.
-
-## Прошивка
-
-### Способ 1: веб-установщик (проще всего)
-
-Откройте страницу установщика:
-
-**https://kkazilaev.github.io/ESP32-S3_KKOS/**
-
-Нужен браузер **Chrome** или **Edge** (Web Serial работает только в них и
-только по HTTPS). Подключите плату по USB, нажмите кнопку установки и
-выберите порт. Перед записью установщик сам сверяет чип: если подключена не
-ESP32-S3, прошивка будет остановлена.
-
-Чтобы войти в загрузчик вручную: зажмите **BOOT**, коротко нажмите **RST**,
-затем отпустите **BOOT**.
-
-### Способ 2: Espressif Flash Download Tool
-
-Скачайте 4 файла из раздела Releases и укажите каждому свой адрес:
-
-| Файл | Адрес |
+| File | Address |
 |---|---|
 | `0x0000_bootloader.bin` | `0x0000` |
 | `0x8000_partitions.bin` | `0x8000` |
 | `0xe000_boot_app0.bin` | `0xe000` |
 | `0x10000_ESP32_KKOS.bin` | `0x10000` |
 
-Выберите чип **ESP32-S3**, режим **Develop**, скорость 921600 (или 460800,
-если связь нестабильна) и нажмите **START**.
+Web installer: https://kkazilaev.github.io/ESP32-S3_KKOS/
 
-### Способ 3: сборка из исходников
+To build from source, install arduino-cli and the ESP32 core, then run `.\flash.ps1` or `.\flash.ps1 -Upload`.
 
-Нужны [arduino-cli](https://arduino.github.io/arduino-cli/) в `PATH` и ядро
-`esp32:esp32` версии 2.0.9. Библиотеки: Adafruit GFX, Adafruit SSD1306,
-Keypad, ELECHOUSE_CC1101_SRC_DRV, RCSwitch.
+Use the firmware only on your own devices and test setups. License: MIT. See `LICENSE` and `DISCLAIMER.md`.
 
-```powershell
-cd <папка с репозиторием>
-.\flash.ps1                 # только собрать
-.\flash.ps1 -Upload         # собрать и прошить (порт определится сам)
-.\flash.ps1 -Upload -Port COM5
-```
-
-Скрипт не содержит локальных путей и работает из любой папки. Если
-`arduino-cli` не в `PATH`, передайте его путь: `-CliPath "C:\tools\arduino-cli.exe"`.
-
-FQBN: `esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=huge_app`.
-Для тестовых Wi-Fi инструментов нужны флаги `-DWT_RAW_TX` и
-`-Wl,--allow-multiple-definition` — они уже прописаны в `flash.ps1`.
-
-## Структура проекта
-
-```
-ESP32-S3_KKOS/
-  ESP32_KKOS/              исходники скетча (Arduino склеивает все .ino)
-    ESP32_KKOS.ino         главный файл: пины, setup/loop, NVS, keep-alive
-    menu_ui.ino            меню, настройки D, навигация
-    subghz_cc1101.ino      CC1101: приём/передача, частоты, слоты
-    wifi_tools.ino         Wi-Fi инструменты
-    ble_tools.ino          Bluetooth LE инструменты
-    led_control.ino        RGB-светодиод
-    bad_apple_data.h       данные клипа для встроенной пасхалки
-  docs/                    сайт с веб-установщиком (GitHub Pages)
-    firmware/              4 .bin файла прошивки v1.7
-    manifest.json          описание для ESP Web Tools
-    index.html             страница установки
-  flash.ps1               переносимый скрипт сборки и прошивки
-  LICENSE                 лицензия MIT
-  DISCLAIMER.md           отказ от ответственности
-```
-
-Папка `ESP32_KKOS` называется так же, как главный `.ino` файл: это
-требование Arduino.
-
-## Важно знать
-
-- Питание CC1101 — только **3.3 В**.
-- Прошивка рассчитана на плату с 16 МБ flash и 8 МБ OPI PSRAM.
-- Все инструменты Wi-Fi и BLE предназначены для собственных устройств и
-  лабораторных стендов. Используйте их только там, где у вас есть разрешение.
-
-## Отказ от ответственности
-
-Проект носит **исключительно образовательный и диагностический характер** и
-предназначен только для тестирования собственных устройств и лабораторных
-стендов с соблюдением местного законодательства о радиочастотах. Автор
-(**kkazilaev**) не несёт ответственности за действия третьих лиц, любой ущерб
-или неправомерное использование прошивки и **не поощряет** вмешательство в
-чужие сети и устройства. Программное обеспечение предоставляется «как есть»
-(`AS IS`). Полный текст: [DISCLAIMER.md](DISCLAIMER.md).
-
-## Лицензия
-
-MIT, Copyright (c) 2026 **kkazilaev**. Можно свободно использовать, изменять и
-распространять проект в собственных форках при сохранении уведомления об
-авторстве и текста лицензии. Подробнее: [LICENSE](LICENSE).
-
----
-
-В прошивке спрятаны пасхалки — они вызываются комбинацией из 4 нажатий.
+The firmware has easter eggs, triggered by a combination of 4 key presses.
