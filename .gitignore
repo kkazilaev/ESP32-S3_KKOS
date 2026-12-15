@@ -1,0 +1,7 @@
+build/
+_tmp_*/
+*.log
+opencode.json
+secrets.h
+.env
+*.key

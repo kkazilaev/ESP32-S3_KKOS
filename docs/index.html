@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KKOS v1.7 — веб-установщик</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  :root {
+    --bg: #071318;
+    --panel: #0d1f27;
+    --line: #16323d;
+    --accent: #00d8ff;
+    --text: #d9edf3;
+    --muted: #8aa8b3;
+    --warn: #ffb020;
+    --danger: #ff5c5c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(circle at 50% -20%, #0c2630 0, var(--bg) 55%);
+    color: var(--text);
+    font: 16px/1.6 "Segoe UI", system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 32px 16px 56px;
+  }
+  main { width: 100%; max-width: 720px; }
+  h1 { margin: 0 0 6px; font-size: 2rem; letter-spacing: .04em; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .warn {
+    border: 1px solid var(--warn);
+    background: rgba(255, 176, 32, .08);
+    color: var(--warn);
+    border-radius: 10px;
+    padding: 14px 18px;
+    font-weight: 600;
+    margin-bottom: 24px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 22px;
+    margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 1.05rem; color: var(--accent); }
+  .install { text-align: center; margin: 28px 0 8px; }
+  esp-web-install-button { --esp-tools-button-color: var(--accent); }
+  .status { margin-top: 14px; font-size: .92rem; color: var(--muted); min-height: 1.4em; }
+  .status.ok { color: #4be08a; }
+  .status.bad { color: var(--danger); }
+  code {
+    background: #0a1c24;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 6px;
+    color: var(--accent);
+    font-size: .92em;
+  }
+  ol { margin: 8px 0 0; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  .muted { color: var(--muted); font-size: .9rem; }
+  .footer { color: var(--muted); font-size: .82rem; text-align: center; margin-top: 28px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1><span>KKOS</span> v1.7</h1>
+  <p class="sub">Прошивка с Sub-GHz, Wi-Fi и Bluetooth инструментами для ESP32-S3.</p>
+
+  <div class="warn">⚠ Прошивка только для ESP32-S3</div>
+
+  <div class="card">
+    <h2>Установка</h2>
+    <p>Подключите плату по USB, нажмите кнопку ниже и выберите последовательный порт.</p>
+
+    <div class="install">
+      <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+    </div>
+
+    <p class="status" id="serial-status">Проверка Web Serial…</p>
+    <p class="muted">
+      Перед записью ESP Web Tools автоматически сверяет семейство чипа
+      <code>ESP32-S3</code> и останавливает прошивку при несовпадении.
+      Установщик не позволит записать эту прошивку в другой чип ESP32.
+    </p>
+  </div>
+
+  <div class="card">
+    <h2>Что нужно</h2>
+    <ol>
+      <li>Браузер <strong>Chrome</strong> или <strong>Edge</strong> на компьютере
+        (Web Serial не работает в Firefox и Safari).</li>
+      <li>Страница открыта по HTTPS (этот сайт — HTTPS).</li>
+      <li>Плата на <strong>ESP32-S3</strong> с 16 МБ flash и 8 МБ OPI PSRAM.</li>
+      <li>USB-кабель с передачей данных, а не только с зарядкой.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h2>Если плата не определяется</h2>
+    <p>Переведите её в загрузчик вручную:</p>
+    <ol>
+      <li>Зажмите кнопку <code>BOOT</code>.</li>
+      <li>Коротко нажмите <code>RST</code> и отпустите.</li>
+      <li>Отпустите <code>BOOT</code>.</li>
+      <li>Снова нажмите кнопку установки и выберите порт.</li>
+    </ol>
+    <p class="muted">
+      Если порт не появился, проверьте драйвер USB-UART (например, CH343)
+      и попробуйте другой кабель или порт.
+    </p>
+  </div>
+
+  <p class="footer">
+    Автор: kkazilaev · Соавторы: DeepSeek, Gemini (частично) ·
+    <a href="https://github.com/kkazilaev/ESP32-S3_KKOS">GitHub</a>
+  </p>
+</main>
+
+<script>
+  const statusEl = document.getElementById("serial-status");
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = "status" + (cls ? " " + cls : "");
+  }
+
+  async function checkSerial() {
+    if (!("serial" in navigator)) {
+      setStatus("Web Serial не поддерживается этим браузером. Откройте страницу в Chrome или Edge.", "bad");
+      return;
+    }
+
+    try {
+      const ports = await navigator.serial.getPorts();
+      if (!ports.length) {
+        setStatus("Web Serial доступен. Порт ещё не выбран — нажмите «Install» и выберите плату.", "ok");
+        return;
+      }
+
+      const info = ports[0].getInfo();
+      const vid = info.usbVendorId !== undefined
+        ? "0x" + info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")
+        : "—";
+      const pid = info.usbProductId !== undefined
+        ? "0x" + info.usbProductId.toString(16).toUpperCase().padStart(4, "0")
+        : "—";
+      setStatus(`Web Serial доступен. Найден порт: VID ${vid}, PID ${pid}. Точная модель чипа проверяется при установке.`, "ok");
+    } catch (err) {
+      setStatus("Не удалось прочитать данные порта: " + err.message, "bad");
+    }
+  }
+
+  if ("serial" in navigator) {
+    navigator.serial.addEventListener("connect", checkSerial);
+    navigator.serial.addEventListener("disconnect", checkSerial);
+  }
+  checkSerial();
+</script>
+</body>
+</html>
