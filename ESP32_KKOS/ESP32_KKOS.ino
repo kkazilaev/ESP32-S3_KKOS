@@ -64,7 +64,7 @@ extern "C" int ieee80211_raw_frame_sanity_check(int iface, void* frame,
 #endif
 
 // --- Firmware version -------------------------------------------------------
-#define KKOS_VERSION    "v1.7"
+#define KKOS_VERSION    "v1.7.1"
 #define KKOS_CODENAME   "Bad Apple"
 #define KKOS_BUILD_DATE "15.12.2026"
 #define KKOS_CHIP       "ESP32 S3"
