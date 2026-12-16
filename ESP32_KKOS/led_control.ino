@@ -4,18 +4,21 @@
   4th main-menu section: RGB LED control on GPIO 48 (ESP32-S3 onboard pixel,
   neopixelWrite). GPIO 38 is the keypad C3 line and is never touched here.
 
-  Modes
+  Modes (8)
     1 Off
-    2 Solid (White / Cyan / Red / Green / Blue / Yellow / Purple)
+    2 Static Torch (White / Cyan / Blue / Green / Yellow / Orange / Red / Purple)
     3 Breathing
-    4 Rainbow cycle
-    5 Strobe
-    6 Police (red/blue flash)
+    4 Rainbow Cycle
+    5 Strobe / Beacon
+    6 Police Flash
+    7 Fire / Candle
+    8 SOS Signal
 
-  Brightness 10..100 %. Mode, colour and brightness are stored in
-  Preferences namespace "kkos_cfg" as led_mode / led_color / led_bright.
-  While a mode other than Off is active it owns the LED and the powerbank
-  keep-alive pulse is suspended (see powerbankKeepAliveService()).
+  Settings: mode, colour, brightness 10..100 % and effect speed (Slow /
+  Normal / Fast) are stored in Preferences namespace "kkos_cfg" as led_mode /
+  led_color / led_bright / led_speed. While a mode other than Off is active it
+  owns the LED and the powerbank keep-alive pulse is suspended (see
+  powerbankKeepAliveService()).
   ============================================================================
 */
 
@@ -26,29 +29,43 @@ enum LedModeId : uint8_t {
   LED_RAINBOW,
   LED_STROBE,
   LED_POLICE,
+  LED_FIRE,
+  LED_SOS,
   LED_MODE_COUNT
 };
 
-constexpr uint8_t LED_COLOR_COUNT = 7;
+enum LedSpeedId : uint8_t {
+  LED_SPEED_SLOW = 0,
+  LED_SPEED_NORMAL,
+  LED_SPEED_FAST,
+  LED_SPEED_COUNT
+};
+
+constexpr uint8_t LED_COLOR_COUNT = 8;
 const uint8_t LED_COLORS[LED_COLOR_COUNT][3] = {
   {255, 255, 255},   // White
   {0,   220, 255},   // Cyan
-  {255, 0,   0},     // Red
-  {0,   255, 0},     // Green
   {0,   80,  255},   // Blue
+  {0,   255, 0},     // Green
   {255, 200, 0},     // Yellow
+  {255, 110, 0},     // Orange
+  {255, 0,   0},     // Red
   {190, 0,   255}    // Purple
 };
 const char* const LED_COLOR_EN[LED_COLOR_COUNT] = {
-  "White", "Cyan", "Red", "Green", "Blue", "Yellow", "Purple"
+  "White", "Cyan", "Blue", "Green", "Yellow", "Orange", "Red", "Purple"
 };
 const char* const LED_MODE_EN[LED_MODE_COUNT] = {
-  "Off", "Solid", "Breathing", "Rainbow", "Strobe", "Police"
+  "Off", "Torch", "Breathing", "Rainbow", "Strobe", "Police", "Fire", "SOS"
+};
+const char* const LED_SPEED_EN[LED_SPEED_COUNT] = {
+  "Slow", "Normal", "Fast"
 };
 
 uint8_t ledModeIdx   = LED_OFF;
 uint8_t ledColorIdx  = 0;
 uint8_t ledBrightPct = 100;
+uint8_t ledSpeedIdx  = LED_SPEED_NORMAL;
 uint32_t ledLastWrite = 0;
 
 // Menu state
@@ -63,6 +80,11 @@ const char* ledModeName(uint8_t idx) {
 const char* ledColorName(uint8_t idx) {
   if (idx >= LED_COLOR_COUNT) idx = 0;
   return LED_COLOR_EN[idx];
+}
+
+const char* ledSpeedName(uint8_t idx) {
+  if (idx >= LED_SPEED_COUNT) idx = LED_SPEED_NORMAL;
+  return LED_SPEED_EN[idx];
 }
 
 // ---------------------------------------------------------------------------
@@ -102,17 +124,19 @@ void ledLoad() {
   uint8_t mode = cfgPrefs.getUChar("led_mode", LED_OFF);
   uint8_t color = cfgPrefs.getUChar("led_color", 0);
   uint8_t bright = cfgPrefs.getUChar("led_bright", 100);
+  uint8_t speed = cfgPrefs.getUChar("led_speed", LED_SPEED_NORMAL);
   cfgPrefs.end();
 
   ledModeIdx = (mode < LED_MODE_COUNT) ? mode : (uint8_t)LED_OFF;
   ledColorIdx = (color < LED_COLOR_COUNT) ? color : 0;
+  ledSpeedIdx = (speed < LED_SPEED_COUNT) ? speed : (uint8_t)LED_SPEED_NORMAL;
   if (bright < 10) bright = 10;
   if (bright > 100) bright = 100;
   ledBrightPct = bright;
 
-  Serial.printf("LED: mode=%s color=%s bright=%u%%\n",
+  Serial.printf("LED: mode=%s color=%s bright=%u%% speed=%s\n",
                 ledModeName(ledModeIdx), ledColorName(ledColorIdx),
-                (unsigned)ledBrightPct);
+                (unsigned)ledBrightPct, ledSpeedName(ledSpeedIdx));
 }
 
 void ledSave() {
@@ -120,6 +144,7 @@ void ledSave() {
   cfgPrefs.putUChar("led_mode", ledModeIdx);
   cfgPrefs.putUChar("led_color", ledColorIdx);
   cfgPrefs.putUChar("led_bright", ledBrightPct);
+  cfgPrefs.putUChar("led_speed", ledSpeedIdx);
   cfgPrefs.end();
 }
 
@@ -157,9 +182,12 @@ void ledService() {
       break;
 
     case LED_BREATH: {
-      uint32_t phase = now % 2400;
-      uint16_t scale = (phase < 1200) ? (uint16_t)(phase * 255 / 1200)
-                                      : (uint16_t)((2400 - phase) * 255 / 1200);
+      uint32_t period = (ledSpeedIdx == LED_SPEED_SLOW) ? 3600u
+                      : (ledSpeedIdx == LED_SPEED_FAST) ? 1500u : 2400u;
+      uint32_t half = period / 2;
+      uint32_t phase = now % period;
+      uint16_t scale = (phase < half) ? (uint16_t)(phase * 255 / half)
+                                      : (uint16_t)((period - phase) * 255 / half);
       ledWriteRaw((uint8_t)((uint16_t)c[0] * scale / 255),
                   (uint8_t)((uint16_t)c[1] * scale / 255),
                   (uint8_t)((uint16_t)c[2] * scale / 255));
@@ -167,23 +195,59 @@ void ledService() {
     }
 
     case LED_RAINBOW: {
+      uint32_t div = (ledSpeedIdx == LED_SPEED_SLOW) ? 16u
+                   : (ledSpeedIdx == LED_SPEED_FAST) ? 6u : 10u;
       uint8_t r, g, b;
-      ledHsvToRgb((uint16_t)((now / 10) % 360), &r, &g, &b);
+      ledHsvToRgb((uint16_t)((now / div) % 360), &r, &g, &b);
       ledWriteRaw(r, g, b);
       break;
     }
 
     case LED_STROBE: {
-      bool on = ((now / 90) % 2) == 0;
+      uint32_t half = (ledSpeedIdx == LED_SPEED_SLOW) ? 160u
+                    : (ledSpeedIdx == LED_SPEED_FAST) ? 55u : 90u;
+      bool on = ((now / half) % 2) == 0;
       if (on) ledWriteRaw(c[0], c[1], c[2]);
       else ledWriteRaw(0, 0, 0);
       break;
     }
 
     case LED_POLICE: {
-      bool blue = ((now / 180) % 2) == 0;
+      uint32_t half = (ledSpeedIdx == LED_SPEED_SLOW) ? 260u
+                    : (ledSpeedIdx == LED_SPEED_FAST) ? 110u : 180u;
+      bool blue = ((now / half) % 2) == 0;
       if (blue) ledWriteRaw(0, 0, 255);
       else ledWriteRaw(255, 0, 0);
+      break;
+    }
+
+    case LED_FIRE: {
+      uint32_t tick = (ledSpeedIdx == LED_SPEED_SLOW) ? 70u
+                    : (ledSpeedIdx == LED_SPEED_FAST) ? 28u : 45u;
+      uint32_t rnd = wtRandom();
+      uint8_t g = (uint8_t)(35 + (rnd % 120));
+      uint8_t r = (uint8_t)(200 + (rnd >> 8) % 56);
+      ledWriteRaw(r, g, 0);
+      (void)tick;
+      break;
+    }
+
+    case LED_SOS: {
+      static const uint8_t pat[18] = {1, 1, 1, 1, 1, 3, 3, 1, 3, 1, 3, 3,
+                                      1, 1, 1, 1, 1, 7};
+      uint32_t unit = (ledSpeedIdx == LED_SPEED_SLOW) ? 220u
+                    : (ledSpeedIdx == LED_SPEED_FAST) ? 100u : 150u;
+      uint32_t total = 0;
+      for (uint8_t i = 0; i < 18; i++) total += pat[i];
+      uint32_t t = (now / unit) % total;
+      uint32_t acc = 0;
+      bool on = false;
+      for (uint8_t i = 0; i < 18; i++) {
+        if (t < acc + pat[i]) { on = (i % 2) == 0; break; }
+        acc += pat[i];
+      }
+      if (on) ledWriteRaw(c[0], c[1], c[2]);
+      else ledWriteRaw(0, 0, 0);
       break;
     }
 
@@ -197,6 +261,11 @@ void ledService() {
 // ---------------------------------------------------------------------------
 void ledApplyAndSave() {
   ledSave();
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("LED: mode=%s color=%s bright=%u%% speed=%s\n",
+                ledModeName(ledModeIdx), ledColorName(ledColorIdx),
+                (unsigned)ledBrightPct, ledSpeedName(ledSpeedIdx));
+#endif
   uiDirty = true;
 }
 
@@ -215,6 +284,11 @@ void ledCycleBrightness() {
   ledApplyAndSave();
 }
 
+void ledCycleSpeed() {
+  ledSpeedIdx = (uint8_t)((ledSpeedIdx + 1) % LED_SPEED_COUNT);
+  ledApplyAndSave();
+}
+
 void enterLedMenu() {
   ledMenuIndex = 0;
   ledDigitNav.lastDigit = 0;
@@ -227,48 +301,49 @@ void drawLedMenuScreen() {
   beginFrame();
   drawHeader("LED CONTROL");
 
-  char line[30];
-  snprintf(line, sizeof(line), "1.Mode: %s",
-           ledModeName(ledModeIdx));
+  char line[32];
+  snprintf(line, sizeof(line), "1.Mode: %s", ledModeName(ledModeIdx));
   drawRow(13, line, ledMenuIndex == 0);
 
-  snprintf(line, sizeof(line), "2.Color: %s",
-           ledColorName(ledColorIdx));
+  snprintf(line, sizeof(line), "2.Color: %s", ledColorName(ledColorIdx));
   drawRow(22, line, ledMenuIndex == 1);
 
-  snprintf(line, sizeof(line), "3.Bright: %u%%",
-           (unsigned)ledBrightPct);
+  snprintf(line, sizeof(line), "3.Bright: %u%%", (unsigned)ledBrightPct);
   drawRow(31, line, ledMenuIndex == 2);
 
-  drawRow(40, "4.Turn OFF", ledMenuIndex == 3);
+  snprintf(line, sizeof(line), "4.Speed: %s", ledSpeedName(ledSpeedIdx));
+  drawRow(40, line, ledMenuIndex == 3);
 
-  display.setCursor(0, 49);
-  display.print("#/C change  A/B move");
+  drawRow(49, "5.Turn OFF", ledMenuIndex == 4);
+
   display.setCursor(0, 57);
-  display.print("* or D = back");
+  display.print("* back   C change");
 }
 
 void handleLedMenuKey(char key) {
-  if (digitNavEvent(key, 4, &ledMenuIndex, &ledDigitNav, millis())) {
+  if (digitNavEvent(key, 5, &ledMenuIndex, &ledDigitNav, millis())) {
     key = '#';
   }
 
   switch (key) {
     case 'A':
-      ledMenuIndex = (ledMenuIndex == 0) ? 3 : (uint8_t)(ledMenuIndex - 1);
+      ledMenuIndex = (ledMenuIndex == 0) ? 4 : (uint8_t)(ledMenuIndex - 1);
       ledDigitNav.lastDigit = 0;
       uiDirty = true;
       break;
     case 'B':
-      ledMenuIndex = (uint8_t)((ledMenuIndex + 1) % 4);
+      ledMenuIndex = (uint8_t)((ledMenuIndex + 1) % 5);
       ledDigitNav.lastDigit = 0;
       uiDirty = true;
       break;
     case 'C':
+      ledCycleColor();
+      break;
     case '#':
       if (ledMenuIndex == 0) ledCycleMode();
       else if (ledMenuIndex == 1) ledCycleColor();
       else if (ledMenuIndex == 2) ledCycleBrightness();
+      else if (ledMenuIndex == 3) ledCycleSpeed();
       else {
         ledModeIdx = LED_OFF;
         ledApplyAndSave();

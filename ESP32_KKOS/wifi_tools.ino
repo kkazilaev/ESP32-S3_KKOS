@@ -2621,6 +2621,7 @@ void rawTxSelfTest() {
   stNewFeatureTest();
   stWifiToolTest();
   stBleToolTest();
+  stBrowserTest();
 
   wirelessRadioOff();
   goMain();

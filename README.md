@@ -4,6 +4,8 @@
 
 This firmware works only on ESP32-S3. It does not run on ESP32, ESP32-C3, ESP32-C6 or ESP8266.
 
+Current version: v1.8 (SONIC).
+
 Author: kkazilaev. Co-authors: DeepSeek (code) and partly Gemini (architecture and prompts).
 
 ## Features
@@ -12,6 +14,7 @@ Author: kkazilaev. Co-authors: DeepSeek (code) and partly Gemini (architecture a
 - WiFi: access point scanner, channel analyzer, RSSI radar, hidden SSID finder, packet monitor and client tools.
 - Bluetooth LE: scanner, tracker radar, vendor monitor, GATT explorer, beacon reader and test tools.
 - LED Control: built-in RGB LED on GPIO 48.
+- Browser: text pages with T9 input and an on-screen keyboard.
 - Settings on `D`: Powerbank Keep-Alive and About.
 - Cyrillic to Latin transliteration for Russian WiFi and Bluetooth names.
 
@@ -100,4 +103,4 @@ To build from source, install arduino-cli and the ESP32 core, then run `.\flash.
 
 Use the firmware only on your own devices and test setups. License: MIT. See `LICENSE` and `DISCLAIMER.md`.
 
-The firmware has easter eggs, triggered by a combination of 4 key presses.
+The firmware has a few hidden extras. They are undocumented on purpose.

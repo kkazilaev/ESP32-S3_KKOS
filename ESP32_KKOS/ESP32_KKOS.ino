@@ -44,7 +44,10 @@
 #include <RCSwitch.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <esp_wifi.h>
+#include <esp32-hal-psram.h>
 #include <WebServer.h>
 #include <BLEDevice.h>
 #include <BLEScan.h>
@@ -64,9 +67,9 @@ extern "C" int ieee80211_raw_frame_sanity_check(int iface, void* frame,
 #endif
 
 // --- Firmware version -------------------------------------------------------
-#define KKOS_VERSION    "v1.7.1"
-#define KKOS_CODENAME   "Bad Apple"
-#define KKOS_BUILD_DATE "15.12.2026"
+#define KKOS_VERSION    "v1.8"
+#define KKOS_CODENAME   "SONIC"
+#define KKOS_BUILD_DATE "16.12.2026"
 #define KKOS_CHIP       "ESP32 S3"
 
 // --- Pins -------------------------------------------------------------------
@@ -159,7 +162,12 @@ enum UiMode : uint8_t {
   MODE_WIRELESS_TOOL,
   MODE_LED_MENU,
   MODE_BAD_APPLE,
-  MODE_ABOUT
+  MODE_ABOUT,
+  MODE_BROWSER_MENU,
+  MODE_BROWSER_PAGE,
+  MODE_BROWSER_WIFI,
+  MODE_KEYBOARD,
+  MODE_SONIC
 };
 
 UiMode mode = MODE_HOME;
@@ -516,6 +524,12 @@ void drawMessageScreen();
 void drawBadAppleScreen();
 void startBadApple();
 int  homeBadaFeed(char key);
+void enterAboutScreen();
+void startSonic(UiMode returnMode, bool withRing);
+void sonicToggleTitle();
+bool sonicTitleIsOn();
+void drawSonicScreen();
+void handleSonicKey(char key);
 void showMessage(const char* title, const char* line1, const char* line2,
                  UiMode returnMode, uint16_t durationMs);
 void setMode(UiMode newMode);
@@ -683,6 +697,25 @@ void enterLedMenu();
 void drawLedMenuScreen();
 void handleLedMenuKey(char key);
 
+// text_browser
+void enterBrowserMenu();
+void browserShutdown();
+void drawBrowserMenuScreen();
+void drawBrowserPageScreen();
+void drawBrowserWifiScreen();
+void handleBrowserMenuKey(char key);
+void handleBrowserPageKey(char key);
+void handleBrowserWifiKey(char key);
+void browserLoadUrl(const char* url);
+void browserSubmitUrl(const char* url);
+void browserSearch(const char* query);
+void browserWifiPassword(const char* pass);
+void kbdOpen(const char* title, const char* initial, uint8_t purpose,
+             uint8_t maxLen);
+bool kbdActive();
+void kbdHandleKey(char key);
+void drawKeyboardScreen();
+
 // config
 const char* wtName(uint8_t tool);
 
@@ -725,6 +758,7 @@ void bleGattDisconnect();
 #ifdef WT_RAW_SELFTEST
 void rawTxSelfTest();
 void stPollSerialKeys();
+void stBrowserTest();
 #endif
 
 // ===========================================================================

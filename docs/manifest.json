@@ -1,6 +1,6 @@
 {
-  "name": "KKOS v1.7.1",
-  "version": "1.7.1",
+  "name": "KKOS v1.8",
+  "version": "1.8",
   "new_install_prompt_erase": true,
   "builds": [
     {
