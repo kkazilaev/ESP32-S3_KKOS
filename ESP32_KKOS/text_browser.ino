@@ -1,30 +1,38 @@
 /*
   text_browser.ino
   ============================================================================
-  Text browser for KKOS v1.8 (SONIC).
+  Text browser for KKOS v1.8.1 (SONIC).
 
   Menu
     1. Enter URL          - on-screen keyboard
-    2. FrogFind Search    - http://frogfind.com/?q=...
-    3. Weather            - http://wttr.in/Izberbash?format=3
+    2. FrogFind Search    - http://frogfind.com/?q=...&lang=ru|en
+    3. Weather            - Open-Meteo; city auto-detected by Wi-Fi or manual
     4. NPR Text News      - https://text.npr.org/
-    5. Wi-Fi Connect      - saved network or scan + password
+    5. Wi-Fi Connect      - always scan, then connect / retry / forget saved
+    6. Browser Settings   - Site Lang: [RU / EN]
 
   Page
     A / B   scroll one line
     1..9    follow numbered link
-    C       new URL
+    C       new URL (Weather page: enter city)
+    #       Weather page: reset city to Wi-Fi auto-detection
     *       back to the browser menu
+
+  Weather city is detected with ip-api.com from the current Wi-Fi connection.
+  A manual city is geocoded with Open-Meteo and stored in Preferences
+  "kkos_cfg" as weather_city / weather_lat / weather_lon.
 
   The HTML page is downloaded into a 64 KB PSRAM buffer (ps_malloc), then
   reduced to plain ASCII text: <script>, <style> and <head> are removed, tags
-  are stripped, links are numbered [1]..[20], Cyrillic is transliterated.
+  are stripped, links are numbered [1]..[20], Cyrillic is transliterated when
+  Site Lang is RU. Words are reflowed to 21 columns; empty lines are collapsed.
   Leaving the browser (menu -> *) switches Wi-Fi off and frees the buffer.
 
   On-screen keyboard (modal, C switches, mode saved in Preferences "kbd_mode")
     T9:  digits 2..9 letters, 0 space/0, 1 punctuation
          A backspace, B case, C OSK, # confirm, * cancel
-    OSK: A up, B down, 1 left, 3 right, # select, C T9, * cancel
+    OSK: 2 up, 8 down, 4 left, 6 right, 5 insert, 3 case,
+         A DEL, # Enter, C T9, * cancel
   ============================================================================
 */
 
@@ -32,9 +40,24 @@ constexpr uint32_t BR_BUF_SIZE   = 65536;
 constexpr uint16_t BR_TEXT_SIZE  = 8192;
 constexpr uint8_t  BR_LINK_MAX   = 20;
 constexpr uint8_t  BR_AP_MAX     = 16;
-constexpr uint8_t  BR_MENU_COUNT = 5;
+constexpr uint8_t  BR_MENU_COUNT = 6;
 constexpr uint8_t  BR_ROWS       = 5;
 constexpr uint8_t  BR_LINE_CHARS = 21;
+constexpr uint8_t  BR_SITE_LANG_RU = 0;
+constexpr uint8_t  BR_SITE_LANG_EN = 1;
+constexpr char     BR_SITE_LANG_KEY[] = "site_lang";
+constexpr char     BR_CFG_NAMESPACE[] = "kkos_cfg";
+constexpr char     BR_IPWHO_URL[] = "http://ipwho.is/";
+constexpr char     BR_IP_URL[] =
+    "http://ip-api.com/json/?fields=status,city,lat,lon";
+constexpr char     BR_GEO_URL[] =
+    "https://geocoding-api.open-meteo.com/v1/search?name=";
+constexpr char     BR_WEATHER_URL_BASE[] =
+    "https://api.open-meteo.com/v1/forecast?latitude=";
+constexpr char     BR_WEATHER_URL_FIELDS[] =
+    "&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
+    "weather_code,wind_speed_10m,wind_direction_10m,surface_pressure"
+    "&wind_speed_unit=ms";
 
 static uint8_t* brBuf = nullptr;
 static uint16_t brLen = 0;
@@ -46,7 +69,14 @@ static char     brStatus[20] = "";
 static char     brLinks[BR_LINK_MAX][192];
 static uint8_t  brLinkCount = 0;
 static uint8_t  brMenuIndex = 0;
+static uint8_t  brMenuTop = 0;
 static DigitNavState brDigitNav = {0, 0};
+static uint8_t  brSiteLang = BR_SITE_LANG_RU;
+static bool     brSiteLangLoaded = false;
+static uint8_t  brWifiFailSel = 0;
+static char     brReflowBuf[BR_TEXT_SIZE];
+static bool     brPageWeather = false;
+static int      brHttpCode = -1;
 
 static char    brApSsid[BR_AP_MAX][33];
 static int8_t  brApRssi[BR_AP_MAX];
@@ -56,10 +86,19 @@ static uint8_t brWifiIndex = 0, brWifiTop = 0;
 static char    brWifiSsid[33] = "";
 static bool    brWifiEncrypted = false;
 
+static char    brWeatherCity[33] = "";
+static float   brWeatherLat = 0.0f;
+static float   brWeatherLon = 0.0f;
+
 // ---------------------------------------------------------------------------
 // On-screen keyboard state
 // ---------------------------------------------------------------------------
-enum KbdPurpose : uint8_t { KBD_URL = 0, KBD_SEARCH, KBD_WIFI_PASS };
+enum KbdPurpose : uint8_t {
+  KBD_URL = 0,
+  KBD_SEARCH,
+  KBD_WIFI_PASS,
+  KBD_CITY
+};
 
 static bool     kbdOn = false;
 static char     kbdTitle[20];
@@ -89,6 +128,55 @@ static const char* const OSK_KEYS[44] = {
   "a", "s", "d", "f", "g", "h", "j", "k", "l", "-", ":",
   "z", "x", "c", "v", "b", "n", "m", "_", "@", "SP", "DEL"
 };
+
+static void brLoadSiteLang() {
+  if (brSiteLangLoaded) return;
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, true);
+  brSiteLang = p.getUChar(BR_SITE_LANG_KEY, BR_SITE_LANG_RU);
+  p.end();
+  if (brSiteLang > BR_SITE_LANG_EN) brSiteLang = BR_SITE_LANG_RU;
+  brSiteLangLoaded = true;
+}
+
+static void brSaveSiteLang() {
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, false);
+  p.putUChar(BR_SITE_LANG_KEY, brSiteLang);
+  p.end();
+  brSiteLangLoaded = true;
+}
+
+static const char* brAcceptLanguage() {
+  return (brSiteLang == BR_SITE_LANG_RU) ? "ru-RU,ru;q=0.9"
+                                         : "en-US,en;q=0.9";
+}
+
+static const char* brSiteLangLabel() {
+  return (brSiteLang == BR_SITE_LANG_RU) ? "RU" : "EN";
+}
+
+static String urlEncode(const String& input) {
+  String enc;
+  enc.reserve(input.length() * 3);
+  static const char HEX_DIGITS[] = "0123456789ABCDEF";
+  for (size_t i = 0; i < input.length(); i++) {
+    char c = input[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+        c == '~') {
+      enc += c;
+    } else if (c == ' ') {
+      enc += '+';
+    } else {
+      uint8_t v = (uint8_t)c;
+      enc += '%';
+      enc += HEX_DIGITS[v >> 4];
+      enc += HEX_DIGITS[v & 0x0F];
+    }
+  }
+  return enc;
+}
 
 static void kbdLoadPref() {
   if (kbdLoaded) return;
@@ -158,6 +246,9 @@ static void kbdT9Key(char key) {
   kbdLastMs = now;
 }
 
+void browserCitySubmit(const char* city);
+static void browserWeatherLoad();
+
 static void kbdConfirm() {
   char value[96];
   copyText(value, sizeof(value), kbdBuf);
@@ -171,6 +262,7 @@ static void kbdConfirm() {
 
   if (purpose == KBD_URL)         browserSubmitUrl(value);
   else if (purpose == KBD_SEARCH) browserSearch(value);
+  else if (purpose == KBD_CITY)   browserCitySubmit(value);
   else                            browserWifiPassword(value);
 }
 
@@ -197,6 +289,8 @@ void kbdOpen(const char* title, const char* initial, uint8_t purpose,
   kbdLastDigit = 0;
   kbdLastMs = 0;
   kbdOskIdx = 0;
+  kbdUpper = false;                       // T9 starts lowercase
+
 #ifdef WT_RAW_SELFTEST
   Serial.printf("KBD: open mode=%s title=%s\n", kbdMode == 0 ? "T9" : "OSK",
                 kbdTitle);
@@ -238,32 +332,42 @@ void kbdHandleKey(char key) {
   }
 
   switch (key) {
-    case 'A':
+    case '2':
       kbdOskIdx = (kbdOskIdx >= 11) ? (uint8_t)(kbdOskIdx - 11)
                                     : (uint8_t)(kbdOskIdx + 33);
       uiDirty = true;
       break;
-    case 'B':
+    case '8':
       kbdOskIdx = (uint8_t)((kbdOskIdx + 11) % 44);
       uiDirty = true;
       break;
-    case '1':
+    case '4':
       kbdOskIdx = ((kbdOskIdx % 11) == 0) ? (uint8_t)(kbdOskIdx + 10)
                                           : (uint8_t)(kbdOskIdx - 1);
       uiDirty = true;
       break;
-    case '3':
+    case '6':
       kbdOskIdx = ((kbdOskIdx % 11) == 10) ? (uint8_t)(kbdOskIdx - 10)
                                            : (uint8_t)(kbdOskIdx + 1);
       uiDirty = true;
       break;
-    case '#': {
+    case '5': {
       const char* k = OSK_KEYS[kbdOskIdx];
       if (strcmp(k, "SP") == 0) kbdInsert(' ');
       else if (strcmp(k, "DEL") == 0) kbdBackspace();
       else kbdInsert(kbdApplyCase(k[0]));
       break;
     }
+    case '3':
+      kbdUpper = !kbdUpper;
+      uiDirty = true;
+      break;
+    case 'A':
+      kbdBackspace();
+      break;
+    case '#':
+      kbdConfirm();
+      break;
     default:
       break;
   }
@@ -331,7 +435,7 @@ void drawKeyboardScreen() {
   display.setTextColor(SSD1306_WHITE);
 
   display.setCursor(0, 56);
-  display.print("C:T9  # OK  * esc");
+  display.print("5 ins 3 Aa A del C:T9");
 }
 
 // ---------------------------------------------------------------------------
@@ -357,16 +461,74 @@ static void brAppend(char c) {
   if (c == '\r' || c == '\t') c = ' ';
   if ((uint8_t)c < 32) return;
   if (brLineLen == 0 && c == ' ') return;
-  if (brLineLen >= BR_LINE_CHARS) {
-    brNewline();
-    brLineLen = 0;
-    if (c == ' ') return;
-  }
   if (brTextLen < BR_TEXT_SIZE - 1) {
     brText[brTextLen++] = c;
     brText[brTextLen] = '\0';
     brLineLen++;
   }
+}
+
+// Reflow collected text into 21-column lines on word boundaries. Paragraph
+// breaks become single newlines; runs of empty lines are removed.
+static void brReflow() {
+  uint16_t out = 0;
+  uint16_t line = 0;
+  uint16_t i = 0;
+
+  while (i < brTextLen && out < BR_TEXT_SIZE - 2) {
+    if (brText[i] == '\n') {
+      if (line > 0) {
+        brReflowBuf[out++] = '\n';
+        line = 0;
+      }
+      while (i < brTextLen && brText[i] == '\n') i++;
+      continue;
+    }
+
+    while (i < brTextLen && brText[i] == ' ') i++;
+    if (i >= brTextLen) break;
+    if (brText[i] == '\n') continue;
+
+    uint16_t ws = i;
+    while (i < brTextLen && brText[i] != ' ' && brText[i] != '\n') i++;
+    uint16_t wl = (uint16_t)(i - ws);
+    if (wl == 0) continue;
+
+    if (line > 0 && (uint16_t)(line + 1 + wl) > BR_LINE_CHARS) {
+      brReflowBuf[out++] = '\n';
+      line = 0;
+    }
+    if (line > 0) {
+      brReflowBuf[out++] = ' ';
+      line++;
+    }
+
+    uint16_t k = 0;
+    while (k < wl && out < BR_TEXT_SIZE - 2) {
+      if (line >= BR_LINE_CHARS) {
+        brReflowBuf[out++] = '\n';
+        line = 0;
+      }
+      uint16_t take = (uint16_t)(BR_LINE_CHARS - line);
+      if (take > (uint16_t)(wl - k)) take = (uint16_t)(wl - k);
+      if ((uint16_t)(out + take) > BR_TEXT_SIZE - 2)
+        take = (uint16_t)(BR_TEXT_SIZE - 2 - out);
+      if (take == 0) break;
+      memcpy(brReflowBuf + out, brText + ws + k, take);
+      out = (uint16_t)(out + take);
+      line = (uint16_t)(line + take);
+      k = (uint16_t)(k + take);
+      if (k < wl) {
+        brReflowBuf[out++] = '\n';
+        line = 0;
+      }
+    }
+  }
+
+  while (out > 0 && brReflowBuf[out - 1] == '\n') out--;
+  brReflowBuf[out] = '\0';
+  copyText(brText, BR_TEXT_SIZE, brReflowBuf);
+  brTextLen = out;
 }
 
 static bool brTagNameIs(const char* tag, uint16_t len, const char* name) {
@@ -522,6 +684,10 @@ static bool brBlockTag(const char* nm, uint16_t nlen) {
          brTagNameIs(nm, nlen, "tr") ||
          brTagNameIs(nm, nlen, "ul") ||
          brTagNameIs(nm, nlen, "ol") ||
+         brTagNameIs(nm, nlen, "td") ||
+         brTagNameIs(nm, nlen, "th") ||
+         brTagNameIs(nm, nlen, "dt") ||
+         brTagNameIs(nm, nlen, "dd") ||
          brTagNameIs(nm, nlen, "table") ||
          brTagNameIs(nm, nlen, "section") ||
          brTagNameIs(nm, nlen, "article") ||
@@ -603,6 +769,32 @@ static void browserExtract() {
       continue;
     }
 
+    uint8_t uc = (uint8_t)c;
+    if (uc >= 0x80) {
+      uint8_t need = 1;
+      if ((uc & 0xE0) == 0xC0) need = 2;
+      else if ((uc & 0xF0) == 0xE0) need = 3;
+      else if ((uc & 0xF8) == 0xF0) need = 4;
+
+      if (brPos + need <= brLen) {
+        if (brSiteLang == BR_SITE_LANG_RU) {
+          String raw;
+          for (uint8_t k = 0; k < need; k++)
+            raw += (char)brBuf[brPos + k];
+          String translit = translitUtf8ToAscii(raw);
+          for (size_t k = 0; k < translit.length(); k++)
+            brAppend(translit[k]);
+        } else {
+          brAppend('?');
+        }
+        brPos = (uint16_t)(brPos + need);
+        continue;
+      }
+      brAppend('?');
+      brPos++;
+      continue;
+    }
+
     brPos++;
     if (c == '\r') continue;
     if (c == '\n' || c == '\t') c = ' ';
@@ -614,45 +806,66 @@ static void browserExtract() {
   while (brTextLen > 0 &&
          (brText[brTextLen - 1] == '\n' || brText[brTextLen - 1] == ' '))
     brText[--brTextLen] = '\0';
+
+  brReflow();
 }
 
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
-static bool browserWifiEnsure() {
+// Browser network loads never auto-connect. If the station is not associated,
+// skip the request entirely and show the dedicated prompt.
+static bool browserWifiReady() {
   if (WiFi.status() == WL_CONNECTED) return true;
-  if (!wifiStart()) return false;
-
-  Preferences p;
-  p.begin("browser", true);
-  String ssid = p.getString("ssid", "");
-  String pass = p.getString("pass", "");
-  p.end();
-  if (ssid.length() == 0) return false;
-
-  WiFi.begin(ssid.c_str(), pass.c_str());
-  uint32_t t0 = millis();
-  while ((uint32_t)(millis() - t0) < 9000u) {
-    if (WiFi.status() == WL_CONNECTED) return true;
-    delay(100);
-  }
+  setMode(MODE_BROWSER_NO_WIFI);
   return false;
 }
 
-static bool browserFetch(const char* url) {
-  bool https = (strncmp(url, "https://", 8) == 0);
-  HTTPClient http;
-  int code = -1;
+// Large centered status plus a small URL/section line, painted immediately
+// before any blocking HTTP call.
+static void browserShowLoading(const char* label) {
+  beginFrame();
+  drawHeader("BROWSER");
+  printCentered("Loading...", 23, 2);
 
-  http.setTimeout(12000);
+  char small[24];
+  const char* p = label ? label : "";
+  if (!strncmp(p, "https://", 8)) p += 8;
+  else if (!strncmp(p, "http://", 7)) p += 7;
+  snprintf(small, sizeof(small), "%.21s", p);
+  display.setCursor(0, 56);
+  display.print(small);
+  display.display();
+}
+
+static bool browserFetchOnce(const char* url, const char* label = nullptr) {
+  bool https = (strncmp(url, "https://", 8) == 0);
+  int code = -1;
+  brLen = 0;
+
+  browserShowLoading(label ? label : url);
+
+  brLoadSiteLang();
+
+  // Clients outlive HTTPClient: its destructor calls client->stop() even
+  // after a failed connect, so construct them before HTTPClient.
+  WiFiClientSecure sc;
+  WiFiClient cl;
+  HTTPClient http;
+  bool ipLookup = (strstr(url, "ipwho.is") || strstr(url, "ip-api.com"));
+  http.setTimeout(ipLookup ? 8000 : 20000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setUserAgent("Mozilla/5.0 (ESP32-S3; KKOS)");
+  bool frog = (strstr(url, "frogfind.com") != nullptr);
+  // FrogFind sends modern browsers back to its home page; vintage UA gets
+  // real search results. Weather/geocoding keep the Mozilla/5.0 UA.
+  http.setUserAgent(frog ? "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"
+                         : "Mozilla/5.0");
+  http.addHeader("Accept-Language", brAcceptLanguage());
+  http.addHeader("Accept", "text/html,application/json;q=0.9,*/*;q=0.8");
 
   if (https) {
-    WiFiClientSecure* sc = new WiFiClientSecure();
-    if (!sc) return false;
-    sc->setInsecure();
-    if (http.begin(*sc, url)) {
+    sc.setInsecure();
+    if (http.begin(sc, url)) {
       code = http.GET();
       if (code == 200) {
         String page = http.getString();
@@ -664,11 +877,15 @@ static bool browserFetch(const char* url) {
       }
       http.end();
     }
-    delete sc;
+    if (code != 200 && frog) {
+      char tlsErr[64];
+      tlsErr[0] = '\0';
+      sc.lastError(tlsErr, sizeof(tlsErr));
+      Serial.printf("BROWSER: https fail code=%d tls=%s, retry http\n", code,
+                    tlsErr);
+    }
   } else {
-    WiFiClient* cl = new WiFiClient();
-    if (!cl) return false;
-    if (http.begin(*cl, url)) {
+    if (http.begin(cl, url)) {
       code = http.GET();
       if (code == 200) {
         String page = http.getString();
@@ -680,12 +897,47 @@ static bool browserFetch(const char* url) {
       }
       http.end();
     }
-    delete cl;
   }
 
-  Serial.printf("BROWSER: %s -> %d (%u bytes)\n", url, code,
-                (unsigned)brLen);
-  return code == 200 && brLen > 0;
+  brHttpCode = code;
+  bool ok = (code == 200 && brLen > 0);
+  Serial.printf("BROWSER: %s -> %d (%u bytes) ip=%s gw=%s\n", url, code,
+                (unsigned)brLen, WiFi.localIP().toString().c_str(),
+                WiFi.gatewayIP().toString().c_str());
+  if (!ok) Serial.printf("BROWSER: HTTP fail code=%d (%s)\n", code,
+                         http.errorToString(code).c_str());
+  return ok;
+}
+
+static bool browserFetch(const char* url, const char* label = nullptr) {
+  bool ok = browserFetchOnce(url, label);
+  if (!ok && !strncmp(url, "https://", 8) &&
+      (strstr(url, "frogfind.com") || strstr(url, "api.open-meteo.com"))) {
+    String httpUrl = String("http://") + String(url + 8);
+    Serial.printf("BROWSER: retry http %s\n", httpUrl.c_str());
+    ok = browserFetchOnce(httpUrl.c_str(), label);
+  }
+  return ok;
+}
+
+// Shows the real HTTP status on screen; the menu header keeps a short code
+// so the failure stays visible after the message closes.
+static void browserFailMessage(const char* head, const char* title,
+                               const char* action) {
+  char msg[28];
+  if (brHttpCode == 200) {
+    bool city = action && action[0] == 'C';
+    copyText(msg, sizeof(msg), city ? "JSON  C=city" : "No data");
+    copyText(brStatus, sizeof(brStatus), city ? "BAD JSON" : "NO DATA");
+  } else if (brHttpCode > 0) {
+    snprintf(msg, sizeof(msg), "HTTP %d %s", brHttpCode,
+             action ? action : "");
+    snprintf(brStatus, sizeof(brStatus), "HTTP %d", brHttpCode);
+  } else {
+    copyText(msg, sizeof(msg), "No network");
+    copyText(brStatus, sizeof(brStatus), "NET FAIL");
+  }
+  showMessage(head, title, msg, MODE_BROWSER_MENU, 2800);
 }
 
 // ---------------------------------------------------------------------------
@@ -707,11 +959,7 @@ void browserLoadUrl(const char* url) {
   char norm[192];
   browserNormalize(url, norm, sizeof(norm));
 
-  beginFrame();
-  drawHeader("BROWSER");
-  display.setCursor(0, 20);
-  display.print("Loading...");
-  display.display();
+  if (!browserWifiReady()) return;
 
   if (!brBuf) brBuf = (uint8_t*)ps_malloc(BR_BUF_SIZE);
   if (!brBuf) {
@@ -722,16 +970,10 @@ void browserLoadUrl(const char* url) {
   Serial.printf("BROWSER: buf=%p psram_free=%u\n", brBuf,
                 (unsigned)ESP.getFreePsram());
 
-  if (!browserWifiEnsure()) {
-    copyText(brStatus, sizeof(brStatus), "NO WIFI");
-    setMode(MODE_BROWSER_MENU);
-    return;
-  }
-
   brLen = 0;
+  brPageWeather = false;
   if (!browserFetch(norm)) {
-    copyText(brStatus, sizeof(brStatus), "LOAD FAIL");
-    setMode(MODE_BROWSER_MENU);
+    browserFailMessage("BROWSER", "Load fail", "URL");
     return;
   }
 
@@ -776,48 +1018,369 @@ void browserSearch(const char* query) {
     return;
   }
 
-  String enc;
-  enc.reserve(q.length() * 3);
-  static const char HEX_DIGITS[] = "0123456789ABCDEF";
-  for (size_t i = 0; i < q.length(); i++) {
-    char c = q[i];
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
-        c == '~') {
-      enc += c;
-    } else if (c == ' ') {
-      enc += '+';
-    } else {
-      uint8_t v = (uint8_t)c;
-      enc += '%';
-      enc += HEX_DIGITS[v >> 4];
-      enc += HEX_DIGITS[v & 0x0F];
-    }
-  }
+  String enc = urlEncode(q);
 
   char url[192];
-  copyText(url, sizeof(url), "http://frogfind.com/?q=");
+  copyText(url, sizeof(url), "https://frogfind.com/?q=");
   size_t used = strlen(url);
   if (used < sizeof(url) - 1)
     strncat(url, enc.c_str(), sizeof(url) - 1 - used);
+  used = strlen(url);
+  const char* lang = (brSiteLang == BR_SITE_LANG_RU) ? "&lang=ru" : "&lang=en";
+  if (used < sizeof(url) - 1)
+    strncat(url, lang, sizeof(url) - 1 - used);
   browserLoadUrl(url);
+}
+
+// ---------------------------------------------------------------------------
+// Weather (Open-Meteo, no API key) and JSON helpers
+// ---------------------------------------------------------------------------
+static bool brJsonNumberAt(const char* base, const char* key, float* out) {
+  if (!base || !out) return false;
+  char pat[40];
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char* p = strstr(base, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
+  char* end = nullptr;
+  double v = strtod(p, &end);
+  if (end == p) return false;
+  *out = (float)v;
+  return true;
+}
+
+static bool brJsonStringAt(const char* base, const char* key, char* out,
+                           size_t outSize) {
+  if (!base || !out || outSize == 0) return false;
+  char pat[40];
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char* p = strstr(base, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
+  if (*p != '"') return false;
+  p++;
+  size_t i = 0;
+  while (*p && *p != '"' && i < outSize - 1) out[i++] = *p++;
+  out[i] = '\0';
+  return i > 0;
+}
+
+static bool brJsonNumber(const char* key, float* out) {
+  if (!brBuf || !out) return false;
+  // Open-Meteo echoes every key inside "current_units" before the real
+  // numeric "current" object, so start the search past "current":.
+  const char* cur = strstr((const char*)brBuf, "\"current\":");
+  return brJsonNumberAt(cur ? cur : (const char*)brBuf, key, out);
+}
+
+static const char* brWeatherLabel(int code) {
+  if (code == 0) return "Clear";
+  if (code == 1 || code == 2 || code == 3) return "Cloudy";
+  if (code == 45 || code == 48) return "Fog";
+  if (code >= 51 && code <= 67) return "Rain";
+  if (code >= 71 && code <= 77) return "Snow";
+  if (code >= 80 && code <= 82) return "Rain";
+  if (code >= 85 && code <= 86) return "Snow";
+  if (code >= 95 && code <= 99) return "Storm";
+  return "Unknown";
+}
+
+static const char* brWindLabel(float deg) {
+  static const char* const DIRS[8] = {
+    "N", "NE", "E", "SE", "S", "SW", "W", "NW"
+  };
+  int idx = (int)((deg + 22.5f) / 45.0f) & 7;
+  return DIRS[idx];
+}
+
+static void brAddLine(const char* text) {
+  size_t n = strlen(text);
+  if (brTextLen + n + 1 >= BR_TEXT_SIZE) return;
+  memcpy(brText + brTextLen, text, n);
+  brTextLen = (uint16_t)(brTextLen + n);
+  brText[brTextLen++] = '\n';
+  brText[brTextLen] = '\0';
+}
+
+static bool weatherParse() {
+  float tempF, feelsF, humF, codeF, windF, dirF, pressF;
+  if (!brJsonNumber("temperature_2m", &tempF) ||
+      !brJsonNumber("relative_humidity_2m", &humF) ||
+      !brJsonNumber("apparent_temperature", &feelsF) ||
+      !brJsonNumber("weather_code", &codeF) ||
+      !brJsonNumber("wind_speed_10m", &windF) ||
+      !brJsonNumber("wind_direction_10m", &dirF) ||
+      !brJsonNumber("surface_pressure", &pressF)) {
+    return false;
+  }
+
+  char line[48];
+  brTextLen = 0;
+  brText[0] = '\0';
+
+  brAddLine(brWeatherCity[0] ? brWeatherCity : "Weather");
+  snprintf(line, sizeof(line), "Temp: %+.1f C", (double)tempF);
+  brAddLine(line);
+  snprintf(line, sizeof(line), "Feels: %+.1f C", (double)feelsF);
+  brAddLine(line);
+  brAddLine(brWeatherLabel((int)(codeF + 0.5f)));
+  snprintf(line, sizeof(line), "Humidity: %d%%", (int)(humF + 0.5f));
+  brAddLine(line);
+  snprintf(line, sizeof(line), "Wind: %.1f m/s (%s)", (double)windF,
+           brWindLabel(dirF));
+  brAddLine(line);
+  snprintf(line, sizeof(line), "Pressure: %d hPa", (int)(pressF + 0.5f));
+  brAddLine(line);
+
+  if (brTextLen > 0 && brText[brTextLen - 1] == '\n')
+    brText[--brTextLen] = '\0';
+  return true;
+}
+
+static bool brJsonBoolTrue(const char* base, const char* key) {
+  if (!base) return false;
+  char pat[40];
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char* p = strstr(base, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  while (*p == ' ') p++;
+  return strncmp(p, "true", 4) == 0;
+}
+
+static bool brParseDetectedCity(const char* root, bool ipwho) {
+  if (!root) return false;
+
+  float lat, lon;
+  if (ipwho) {
+    if (!brJsonBoolTrue(root, "success")) return false;
+    if (!brJsonNumberAt(root, "latitude", &lat) ||
+        !brJsonNumberAt(root, "longitude", &lon)) return false;
+  } else {
+    char status[12];
+    if (!brJsonStringAt(root, "status", status, sizeof(status)) ||
+        strcmp(status, "success") != 0) return false;
+    if (!brJsonNumberAt(root, "lat", &lat) ||
+        !brJsonNumberAt(root, "lon", &lon)) return false;
+  }
+
+  char city[64];
+  if (!brJsonStringAt(root, "city", city, sizeof(city))) return false;
+
+  String clean = translitUtf8ToAscii(String(city));
+  clean.trim();
+  if (clean.length() == 0) return false;
+
+  copyText(brWeatherCity, sizeof(brWeatherCity), clean.c_str());
+  brWeatherLat = lat;
+  brWeatherLon = lon;
+  Serial.printf("BROWSER: auto city=%s lat=%.4f lon=%.4f via %s\n",
+                brWeatherCity, (double)brWeatherLat, (double)brWeatherLon,
+                ipwho ? "ipwho.is" : "ip-api.com");
+  return true;
+}
+
+static bool browserDetectCity() {
+  if (browserFetch(BR_IPWHO_URL, "City") &&
+      brParseDetectedCity((const char*)brBuf, true)) {
+    return true;
+  }
+  int firstCode = brHttpCode;
+  Serial.printf("BROWSER: ipwho.is fail http=%d\n", firstCode);
+
+  if (browserFetch(BR_IP_URL, "City") &&
+      brParseDetectedCity((const char*)brBuf, false)) {
+    return true;
+  }
+  if (brHttpCode <= 0) brHttpCode = firstCode;
+  Serial.printf("BROWSER: city detect fail http=%d\n", brHttpCode);
+  return false;
+}
+
+static bool browserGeocodeCity(const char* city) {
+  String q = translitUtf8ToAscii(String(city ? city : ""));
+  q.trim();
+  if (q.length() == 0) return false;
+
+  String enc = urlEncode(q);
+  char url[320];
+  snprintf(url, sizeof(url), "%s%s&count=1&format=json",
+           BR_GEO_URL, enc.c_str());
+  if (!browserFetch(url, "City")) return false;
+
+  const char* res = strstr((const char*)brBuf, "\"results\"");
+  if (!res) return false;
+
+  float lat, lon;
+  if (!brJsonNumberAt(res, "latitude", &lat) ||
+      !brJsonNumberAt(res, "longitude", &lon)) {
+    return false;
+  }
+
+  char name[64];
+  if (!brJsonStringAt(res, "name", name, sizeof(name))) {
+    copyText(name, sizeof(name), q.c_str());
+  }
+  String clean = translitUtf8ToAscii(String(name));
+  clean.trim();
+  if (clean.length() == 0) clean = q;
+  copyText(brWeatherCity, sizeof(brWeatherCity), clean.c_str());
+  brWeatherLat = lat;
+  brWeatherLon = lon;
+
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, false);
+  p.putString("weather_city", brWeatherCity);
+  p.putFloat("weather_lat", brWeatherLat);
+  p.putFloat("weather_lon", brWeatherLon);
+  p.end();
+
+  Serial.printf("BROWSER: city=%s lat=%.4f lon=%.4f saved\n",
+                brWeatherCity, (double)brWeatherLat, (double)brWeatherLon);
+  return true;
+}
+
+void browserCitySubmit(const char* city) {
+  char tmp[64];
+  copyText(tmp, sizeof(tmp), city ? city : "");
+  char* s = tmp;
+  while (*s == ' ') s++;
+  size_t l = strlen(s);
+  while (l > 0 && s[l - 1] == ' ') s[--l] = '\0';
+  if (!*s) {
+    setMode(MODE_BROWSER_MENU);
+    return;
+  }
+
+  if (!browserWifiReady()) return;
+
+  if (!brBuf) brBuf = (uint8_t*)ps_malloc(BR_BUF_SIZE);
+  if (!brBuf) {
+    copyText(brStatus, sizeof(brStatus), "NO PSRAM");
+    setMode(MODE_BROWSER_MENU);
+    return;
+  }
+
+  if (!browserGeocodeCity(s)) {
+    browserFailMessage("WEATHER", "City fail", "C=city");
+    return;
+  }
+
+  browserWeatherLoad();
+}
+
+static void browserWeatherLoad() {
+  if (!browserWifiReady()) return;
+
+  if (!brBuf) brBuf = (uint8_t*)ps_malloc(BR_BUF_SIZE);
+  if (!brBuf) {
+    copyText(brStatus, sizeof(brStatus), "NO PSRAM");
+    setMode(MODE_BROWSER_MENU);
+    return;
+  }
+
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, true);
+  String savedCity = p.getString("weather_city", "");
+  float savedLat = p.getFloat("weather_lat", 0.0f);
+  float savedLon = p.getFloat("weather_lon", 0.0f);
+  p.end();
+
+  if (savedCity.length() > 0) {
+    String clean = translitUtf8ToAscii(savedCity);
+    clean.trim();
+    copyText(brWeatherCity, sizeof(brWeatherCity), clean.c_str());
+    bool valid = !(savedLat == 0.0f && savedLon == 0.0f) &&
+                 savedLat >= -90.0f && savedLat <= 90.0f &&
+                 savedLon >= -180.0f && savedLon <= 180.0f;
+    if (valid) {
+      brWeatherLat = savedLat;
+      brWeatherLon = savedLon;
+    } else if (!browserGeocodeCity(savedCity.c_str())) {
+      browserFailMessage("WEATHER", "City fail", "C=city");
+      return;
+    }
+  } else {
+    if (!browserDetectCity()) {
+      Serial.printf("BROWSER: city fail code=%d\n", brHttpCode);
+      browserFailMessage("WEATHER", "City fail", "C=city");
+      return;
+    }
+  }
+
+  char url[320];
+  snprintf(url, sizeof(url), "%s%.4f&longitude=%.4f%s",
+           BR_WEATHER_URL_BASE, (double)brWeatherLat, (double)brWeatherLon,
+           BR_WEATHER_URL_FIELDS);
+
+  brLen = 0;
+  if (!browserFetch(url, "Weather") || !weatherParse()) {
+    browserFailMessage("WEATHER", "Weather fail", "");
+    return;
+  }
+
+  copyText(brUrl, sizeof(brUrl), url);
+  brScroll = 0;
+  brPageWeather = true;
+  copyText(brStatus, sizeof(brStatus), "OK");
+  setMode(MODE_BROWSER_PAGE);
+  Serial.println("BROWSER: weather OK");
+}
+
+static void brResetWeatherCity() {
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, false);
+  p.remove("weather_city");
+  p.remove("weather_lat");
+  p.remove("weather_lon");
+  p.end();
+
+  brWeatherCity[0] = '\0';
+  brWeatherLat = 0.0f;
+  brWeatherLon = 0.0f;
+  Serial.println("BROWSER: weather city reset to auto");
+  browserWeatherLoad();
 }
 
 // ---------------------------------------------------------------------------
 // Wi-Fi connect
 // ---------------------------------------------------------------------------
+static bool brSavedWifiExists() {
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, true);
+  String ssid = p.getString("wifi_ssid", "");
+  p.end();
+  return ssid.length() > 0;
+}
+
+static void brForgetSavedWifi() {
+  Preferences p;
+  p.begin(BR_CFG_NAMESPACE, false);
+  p.remove("wifi_ssid");
+  p.remove("wifi_pass");
+  p.end();
+
+  WiFi.disconnect(true);
+  if (brWifiIndex > 0) brWifiIndex--;
+  Serial.println("BROWSER: saved Wi-Fi cleared");
+  showMessage("WIFI", "Saved Wi-Fi cleared!", "", MODE_BROWSER_WIFI, 2200);
+}
+
 static void browserWifiScan() {
+  beginFrame();
+  drawHeader("WIFI");
+  printCentered("Scanning...", 23, 2);
+  display.setCursor(0, 56);
+  display.print("Wi-Fi networks");
+  display.display();
+
   if (!wifiStart()) {
     copyText(brStatus, sizeof(brStatus), "NO WIFI");
     setMode(MODE_BROWSER_MENU);
     return;
   }
-
-  beginFrame();
-  drawHeader("WIFI");
-  display.setCursor(0, 20);
-  display.print("Scanning...");
-  display.display();
 
   int n = WiFi.scanNetworks();
   brApCount = 0;
@@ -867,25 +1430,149 @@ void browserWifiPassword(const char* pass) {
   WiFi.begin(brWifiSsid, pass ? pass : "");
   uint32_t t0 = millis();
   bool ok = false;
-  while ((uint32_t)(millis() - t0) < 12000u) {
-    if (WiFi.status() == WL_CONNECTED) { ok = true; break; }
+  bool rejected = false;
+  while ((uint32_t)(millis() - t0) < 10000u) {
+    wl_status_t st = WiFi.status();
+    if (st == WL_CONNECTED) { ok = true; break; }
+    if (st == WL_CONNECT_FAILED) { rejected = true; break; }
     delay(100);
   }
 
   if (ok) {
+    uint32_t ipT0 = millis();
+    while (WiFi.localIP() == IPAddress(0, 0, 0, 0) &&
+           (uint32_t)(millis() - ipT0) < 5000u) delay(100);
+  }
+
+  if (ok) {
     Preferences p;
-    p.begin("browser", false);
-    p.putString("ssid", brWifiSsid);
-    p.putString("pass", pass ? pass : "");
+    p.begin(BR_CFG_NAMESPACE, false);
+    p.putString("wifi_ssid", brWifiSsid);
+    p.putString("wifi_pass", pass ? pass : "");
     p.end();
     copyText(brStatus, sizeof(brStatus), "WIFI OK");
-    Serial.printf("BROWSER: Wi-Fi connected to %s\n", brWifiSsid);
+    Serial.printf("BROWSER: Wi-Fi connected to %s ip=%s gw=%s dns=%s rssi=%d\n",
+                  brWifiSsid, WiFi.localIP().toString().c_str(),
+                  WiFi.gatewayIP().toString().c_str(),
+                  WiFi.dnsIP().toString().c_str(), (int)WiFi.RSSI());
     setMode(MODE_BROWSER_MENU);
   } else {
-    WiFi.disconnect();
-    copyText(brStatus, sizeof(brStatus), "WIFI FAIL");
-    Serial.printf("BROWSER: Wi-Fi failed for %s\n", brWifiSsid);
-    setMode(MODE_BROWSER_WIFI);
+    WiFi.disconnect(true);
+    // Drop the rejected credentials so they never look like a saved network.
+    Preferences p;
+    p.begin(BR_CFG_NAMESPACE, false);
+    p.remove("wifi_ssid");
+    p.remove("wifi_pass");
+    p.end();
+    copyText(brStatus, sizeof(brStatus), "WRONG PASS");
+    brWifiFailSel = 0;
+    Serial.printf("BROWSER: Wi-Fi failed for %s rejected=%d\n",
+                  brWifiSsid, rejected ? 1 : 0);
+    setMode(MODE_BROWSER_WIFI_FAIL);
+  }
+}
+
+void drawBrowserNoWifiScreen() {
+  beginFrame();
+  drawHeader("BROWSER");
+
+  display.setCursor(1, 18);
+  display.print("Wi-Fi not connected!");
+  display.setCursor(1, 30);
+  display.print("Connect in Wi-Fi menu");
+
+  display.setCursor(0, 57);
+  display.print("* back");
+}
+
+void handleBrowserNoWifiKey(char key) {
+  if (key == '*') setMode(MODE_BROWSER_MENU);
+}
+
+void drawBrowserWifiFailScreen() {
+  beginFrame();
+  drawHeader("WIFI FAILED");
+
+  display.setCursor(0, 12);
+  display.print("Wrong password / Failed");
+  char ssid[22];
+  snprintf(ssid, sizeof(ssid), "%.21s", brWifiSsid);
+  display.setCursor(0, 22);
+  display.print(ssid);
+
+  drawRowTight(32, "1. Re-enter password", brWifiFailSel == 0);
+  drawRowTight(40, "2. Select another Wi-Fi", brWifiFailSel == 1);
+  display.setCursor(0, 57);
+  display.print("A/B # select   * back");
+}
+
+static void browserWifiFailAction() {
+  if (brWifiFailSel == 0) {
+    if (brWifiEncrypted) kbdOpen("PASSWORD", "", KBD_WIFI_PASS, 63);
+    else browserWifiPassword("");
+  } else {
+    browserWifiScan();
+  }
+}
+
+void handleBrowserWifiFailKey(char key) {
+  if (key == '*') {
+    setMode(MODE_BROWSER_MENU);
+    return;
+  }
+  if (key == '1') {
+    brWifiFailSel = 0;
+    browserWifiFailAction();
+    return;
+  }
+  if (key == '2') {
+    brWifiFailSel = 1;
+    browserWifiFailAction();
+    return;
+  }
+  if (key == 'A' || key == 'B') {
+    brWifiFailSel = (uint8_t)(brWifiFailSel ^ 1);
+    uiDirty = true;
+    return;
+  }
+  if (key == '#') browserWifiFailAction();
+}
+
+// ---------------------------------------------------------------------------
+// Browser settings
+// ---------------------------------------------------------------------------
+void drawBrowserSettingsScreen() {
+  beginFrame();
+  drawHeader("BROWSER SETTINGS");
+  brLoadSiteLang();
+
+  char line[24];
+  snprintf(line, sizeof(line), "Site Lang: [%s]", brSiteLangLabel());
+  drawRowTight(20, line, true);
+
+  display.setCursor(0, 36);
+  display.print(brSiteLang == BR_SITE_LANG_RU ? "RU: translit pages"
+                                              : "EN: native pages");
+  display.setCursor(0, 47);
+  display.print("# / C toggle");
+  display.setCursor(0, 57);
+  display.print("* back");
+}
+
+void handleBrowserSettingsKey(char key) {
+  if (key == '*') {
+    setMode(MODE_BROWSER_MENU);
+    return;
+  }
+  if (key == '#' || key == 'C' || key == '1' || key == '2') {
+    brLoadSiteLang();
+    brSiteLang = (brSiteLang == BR_SITE_LANG_RU) ? BR_SITE_LANG_EN
+                                                 : BR_SITE_LANG_RU;
+    brSaveSiteLang();
+    uiDirty = true;
+#ifdef WT_RAW_SELFTEST
+    Serial.printf("BROWSER: site_lang=%s\n", brSiteLangLabel());
+#endif
   }
 }
 
@@ -894,9 +1581,11 @@ void browserWifiPassword(const char* pass) {
 // ---------------------------------------------------------------------------
 void enterBrowserMenu() {
   brMenuIndex = 0;
+  brMenuTop = 0;
   brDigitNav.lastDigit = 0;
   brDigitNav.lastMs = 0;
   brStatus[0] = '\0';
+  brPageWeather = false;
   setMode(MODE_BROWSER_MENU);
   Serial.println("Browser menu");
 }
@@ -913,6 +1602,7 @@ void browserShutdown() {
   brLinkCount = 0;
   brStatus[0] = '\0';
   brUrl[0] = '\0';
+  brPageWeather = false;
   wirelessRadioOff();
 }
 
@@ -920,15 +1610,12 @@ static void browserMenuAction(uint8_t idx) {
   switch (idx) {
     case 0: kbdOpen("ENTER URL", "", KBD_URL, 95); break;
     case 1: kbdOpen("FROGFIND", "", KBD_SEARCH, 63); break;
-    case 2: browserLoadUrl("http://wttr.in/Izberbash?format=3"); break;
+    case 2: browserWeatherLoad(); break;
     case 3: browserLoadUrl("https://text.npr.org/"); break;
-    case 4:
-      if (browserWifiEnsure()) {
-        copyText(brStatus, sizeof(brStatus), "WIFI OK");
-        setMode(MODE_BROWSER_MENU);
-      } else {
-        browserWifiScan();
-      }
+    case 4: browserWifiScan(); break;      // always scan, even if connected
+    case 5:
+      brLoadSiteLang();
+      setMode(MODE_BROWSER_SETTINGS);
       break;
     default: break;
   }
@@ -939,7 +1626,7 @@ void drawBrowserMenuScreen() {
   drawHeader("BROWSER");
 
   if (brStatus[0]) {
-    char st[12];
+    char st[16];
     copyText(st, sizeof(st), brStatus);
     display.setTextColor(SSD1306_BLACK);
     int16_t x = (int16_t)(SCREEN_WIDTH - 2 - (int16_t)strlen(st) * 6);
@@ -951,10 +1638,13 @@ void drawBrowserMenuScreen() {
 
   static const char* const ITEMS[BR_MENU_COUNT] = {
     "1.Enter URL", "2.FrogFind Search", "3.Weather",
-    "4.NPR Text News", "5.Wi-Fi Connect"
+    "4.NPR Text News", "5.Wi-Fi Connect", "6.Browser Settings"
   };
-  for (uint8_t i = 0; i < BR_MENU_COUNT; i++) {
-    drawRow(13 + (int16_t)i * 9, ITEMS[i], i == brMenuIndex);
+  listWindow(BR_MENU_COUNT, brMenuIndex, BR_ROWS, &brMenuTop);
+  for (uint8_t r = 0; r < BR_ROWS; r++) {
+    uint8_t idx = (uint8_t)(brMenuTop + r);
+    if (idx >= BR_MENU_COUNT) break;
+    drawRow(11 + (int16_t)r * 9, ITEMS[idx], idx == brMenuIndex);
   }
 
   display.setCursor(0, 57);
@@ -976,6 +1666,8 @@ void handleBrowserMenuKey(char key) {
     brMenuIndex = (uint8_t)((brMenuIndex + 1) % BR_MENU_COUNT);
     brDigitNav.lastDigit = 0;
     uiDirty = true;
+  } else if (key == 'C') {
+    kbdOpen("CITY", "", KBD_CITY, 31);
   } else if (key == '#') {
     browserMenuAction(brMenuIndex);
   } else if (key == '*') {
@@ -1036,7 +1728,8 @@ void drawBrowserPageScreen() {
   }
 
   display.setCursor(0, 56);
-  display.print("A/B 1-9 C=URL *=back");
+  display.print(brPageWeather ? "C=city #=auto *back"
+                              : "A/B 1-9 C=URL *=back");
 }
 
 void handleBrowserPageKey(char key) {
@@ -1056,11 +1749,21 @@ void handleBrowserPageKey(char key) {
     setMode(MODE_BROWSER_MENU);
     return;
   }
+  if (brPageWeather) {
+    if (key == 'C') {
+      kbdOpen("CITY", brWeatherCity, KBD_CITY, 31);
+      return;
+    }
+    if (key == '#') {
+      brResetWeatherCity();
+      return;
+    }
+  }
   if (key == 'C') {
     kbdOpen("ENTER URL", "", KBD_URL, 95);
     return;
   }
-  if (key >= '1' && key <= '9') {
+  if (!brPageWeather && key >= '1' && key <= '9') {
     uint8_t idx = (uint8_t)(key - '1');
     if (idx < brLinkCount) browserLoadUrl(brLinks[idx]);
   }
@@ -1073,7 +1776,9 @@ void drawBrowserWifiScreen() {
   beginFrame();
   drawHeader("WIFI");
 
-  if (brApCount == 0) {
+  bool hasSaved = brSavedWifiExists();
+  uint8_t total = (uint8_t)(brApCount + (hasSaved ? 1 : 0));
+  if (total == 0) {
     display.setCursor(0, 24);
     display.print("No networks");
     display.setCursor(0, 57);
@@ -1081,14 +1786,19 @@ void drawBrowserWifiScreen() {
     return;
   }
 
-  listWindow(brApCount, brWifiIndex, BR_ROWS, &brWifiTop);
+  if (brWifiIndex >= total) brWifiIndex = (uint8_t)(total - 1);
+  listWindow(total, brWifiIndex, BR_ROWS, &brWifiTop);
   for (uint8_t r = 0; r < BR_ROWS; r++) {
     uint8_t idx = (uint8_t)(brWifiTop + r);
-    if (idx >= brApCount) break;
+    if (idx >= total) break;
     char line[40];
-    snprintf(line, sizeof(line), "%s%s", brApEnc[idx] ? "*" : " ",
-             brApSsid[idx]);
-    drawRow(13 + (int16_t)r * 9, line, idx == brWifiIndex);
+    if (hasSaved && idx == total - 1) {
+      copyText(line, sizeof(line), "Forget Saved Wi-Fi");
+    } else {
+      snprintf(line, sizeof(line), "%s%s", brApEnc[idx] ? "*" : " ",
+               brApSsid[idx]);
+    }
+    drawRow(11 + (int16_t)r * 9, line, idx == brWifiIndex);
   }
 
   display.setCursor(0, 57);
@@ -1100,20 +1810,29 @@ void handleBrowserWifiKey(char key) {
     setMode(MODE_BROWSER_MENU);
     return;
   }
-  if (brApCount == 0) return;
+
+  bool hasSaved = brSavedWifiExists();
+  uint8_t total = (uint8_t)(brApCount + (hasSaved ? 1 : 0));
+  if (total == 0) return;
+  if (brWifiIndex >= total) brWifiIndex = (uint8_t)(total - 1);
 
   if (key == 'A') {
-    brWifiIndex = (brWifiIndex == 0) ? (uint8_t)(brApCount - 1)
+    brWifiIndex = (brWifiIndex == 0) ? (uint8_t)(total - 1)
                                      : (uint8_t)(brWifiIndex - 1);
     uiDirty = true;
     return;
   }
   if (key == 'B') {
-    brWifiIndex = (uint8_t)((brWifiIndex + 1) % brApCount);
+    brWifiIndex = (uint8_t)((brWifiIndex + 1) % total);
     uiDirty = true;
     return;
   }
   if (key == '#') {
+    if (hasSaved && brWifiIndex == total - 1) {
+      brForgetSavedWifi();
+      return;
+    }
+    if (brWifiIndex >= brApCount) return;
     copyText(brWifiSsid, sizeof(brWifiSsid), brApSsid[brWifiIndex]);
     brWifiEncrypted = brApEnc[brWifiIndex] != 0;
     if (!brWifiEncrypted) {
