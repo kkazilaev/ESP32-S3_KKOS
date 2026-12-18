@@ -264,19 +264,10 @@ void headerAnimText(HeaderAnimState* s, char* out, size_t outSize) {
 // 4-row viewport (normal size-1 font, 8 px pitch, 1 px gaps) and [D] Settings.
 //   Layout: title y=0..13, line y=15 (gap row 14), viewport y=17..47,
 //   line y=49 (gap row 48), hint y=51 (gap row 50).
-//   The 5th section (Browser) is revealed by scrolling the window; the list
-//   slides by 8 px over 120 ms. The header itself is always static.
+//   The window jumps instantly when the cursor leaves the four visible rows;
+//   there is no slide animation and no waiting for the Browser item.
 // ---------------------------------------------------------------------------
-constexpr uint8_t  HOME_VISIBLE_ROWS = 4;
-constexpr uint32_t HOME_SCROLL_MS    = 120;
-static uint8_t  homeTopDrawn = 0;
-static uint8_t  homeScrollFrom = 0;
-static uint32_t homeScrollStartMs = 0;
-static bool     homeScrollAnim = false;
-
-bool homeScrollActive() {
-  return homeScrollAnim;
-}
+constexpr uint8_t HOME_VISIBLE_ROWS = 4;
 
 static void drawHomeHeader() {
   const char* word = homeTitleBadApple ? "BAD APPLE"
@@ -287,7 +278,7 @@ static void drawHomeHeader() {
   if (!homeTitleAlt && !homeTitleBadApple && !sonicTitleActive) {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
-    display.setCursor(SCREEN_WIDTH - 25, 0);
+    display.setCursor(SCREEN_WIDTH - 2 - (int16_t)strlen(KKOS_VERSION) * 6, 0);
     display.print(KKOS_VERSION);
   }
 
@@ -298,69 +289,28 @@ void drawHomeScreen() {
   beginFrame();
 
   listWindow(HOME_COUNT, homeIndex, HOME_VISIBLE_ROWS, &homeTop);
+  drawHomeHeader();
 
-  uint32_t now = millis();
 #ifdef WT_RAW_SELFTEST
   static bool homeLayoutLogged = false;
   if (!homeLayoutLogged) {
     homeLayoutLogged = true;
-    Serial.println("HOME: layout rows=4 pitch=8 gap=1 margin=1 topLine=15 bottomLine=49");
+    Serial.println("HOME: layout rows=4 pitch=8 gap=1 margin=1 topLine=15 bottomLine=49 instant=1");
   }
 #endif
-  if (!homeScrollAnim && homeTop != homeTopDrawn) {
-    homeScrollFrom = homeTopDrawn;
-    homeScrollStartMs = now;
-    homeScrollAnim = true;
-#ifdef WT_RAW_SELFTEST
-    Serial.printf("HOME: scroll start from=%u to=%u rows=%u..%u\n",
-                  (unsigned)homeScrollFrom, (unsigned)homeTop,
-                  (unsigned)(homeTop + 1),
-                  (unsigned)(homeTop + HOME_VISIBLE_ROWS));
-#endif
-  }
-
-  int16_t off = 0;
-  if (homeScrollAnim) {
-    uint32_t elapsed = (uint32_t)(now - homeScrollStartMs);
-    if (elapsed >= HOME_SCROLL_MS) {
-      homeScrollAnim = false;
-      homeTopDrawn = homeTop;
-#ifdef WT_RAW_SELFTEST
-      Serial.printf("HOME: scroll end top=%u rows=%u..%u\n",
-                    (unsigned)homeTop, (unsigned)(homeTop + 1),
-                    (unsigned)(homeTop + HOME_VISIBLE_ROWS));
-#endif
-    } else {
-      int delta = (int)homeTop - (int)homeScrollFrom;
-      uint32_t remaining = HOME_SCROLL_MS - elapsed;
-      int pixels = (int)((8u * remaining + HOME_SCROLL_MS / 2u) /
-                         HOME_SCROLL_MS);
-      off = (int16_t)(delta * pixels);
-    }
-  } else {
-    homeTopDrawn = homeTop;
-  }
 
   static const char* const HOME_EN[HOME_COUNT] = {
     "Sub-Ghz", "WiFi", "Bluetooth", "LED Control", "Browser"
   };
 
-  int first = (int)homeTop - 1;
-  int last = (int)homeTop + HOME_VISIBLE_ROWS;
-  if (first < 0) first = 0;
-  if (last >= HOME_COUNT) last = HOME_COUNT - 1;
-  for (int i = first; i <= last; i++) {
-    int16_t y = (int16_t)(17 + (i - (int)homeTop) * 8 + off);
+  for (uint8_t r = 0; r < HOME_VISIBLE_ROWS; r++) {
+    uint8_t i = (uint8_t)(homeTop + r);
+    if (i >= HOME_COUNT) break;
     char line[24];
     snprintf(line, sizeof(line), "%u. %s", (unsigned)(i + 1), HOME_EN[i]);
-    drawRowTight(y, line, (uint8_t)i == homeIndex);
+    drawRowTight(17 + (int16_t)r * 8, line, i == homeIndex);
   }
 
-  // Clip the sliding list to the viewport y=17..47, then draw header/footer.
-  display.fillRect(0, 0, SCREEN_WIDTH, 17, SSD1306_BLACK);
-  drawHomeHeader();
-
-  display.fillRect(0, 48, SCREEN_WIDTH, SCREEN_HEIGHT - 48, SSD1306_BLACK);
   display.drawFastHLine(1, 49, SCREEN_WIDTH - 2, SSD1306_WHITE);
   display.setCursor(2, 51);
   display.print("[D] Settings");
@@ -373,13 +323,15 @@ void drawSettingsScreen() {
   beginFrame();
   drawHeader("KKOS SETTINGS");
 
+  listWindow(SETTINGS_COUNT, settingsIndex, VISIBLE_ITEMS, &settingsTop);
+
   char line[32];
   snprintf(line, sizeof(line), "1.PB Keep-Alive: [%s]",
            pbKeepAliveEnabled ? "ON" : "OFF");
-  drawRow(16, line, settingsIndex == 0);
-  drawRow(28, "2.About", settingsIndex == 1);
+  drawRow(11, line, settingsIndex == 0);
+  drawRow(20, "2.About", settingsIndex == 1);
 
-  display.setCursor(0, 56);
+  display.setCursor(0, 57);
   display.print("* / D exit");
 }
 
@@ -564,6 +516,9 @@ void drawUi() {
       case MODE_BROWSER_MENU:  drawBrowserMenuScreen();   break;
       case MODE_BROWSER_PAGE:  drawBrowserPageScreen();   break;
       case MODE_BROWSER_WIFI:  drawBrowserWifiScreen();   break;
+      case MODE_BROWSER_WIFI_FAIL: drawBrowserWifiFailScreen(); break;
+      case MODE_BROWSER_NO_WIFI: drawBrowserNoWifiScreen(); break;
+      case MODE_BROWSER_SETTINGS: drawBrowserSettingsScreen(); break;
       case MODE_KEYBOARD:      drawKeyboardScreen();      break;
       default:                 drawHomeScreen();          break;
     }
@@ -575,9 +530,9 @@ void drawUi() {
 // ---------------------------------------------------------------------------
 // Render scheduling
 //   Static screens repaint only when a key or a state change sets uiDirty.
-//   Live monitors, the one-shot About header, the sliding home list and the
-//   Sonic ring repaint on a fixed millis() clock; collection runs in service
-//   functions and never waits for the display.
+//   Live monitors, the one-shot About header and the Sonic ring repaint on a
+//   fixed millis() clock; collection runs in service functions and never waits
+//   for the display.
 // ---------------------------------------------------------------------------
 static uint32_t uiFrameLastMs = 0;
 constexpr uint32_t UI_FRAME_LIVE_MS = 33;   // ~30 fps on a 400 kHz I2C bus
@@ -594,7 +549,7 @@ bool liveScreenActive() {
       return true;
 
     case MODE_HOME:
-      return homeScrollActive();            // only while the list slides
+      return false;                         // static; redraw only on key events
 
     case MODE_ABOUT:
       return headerAnimActive(&aboutAnim);  // one-shot header animation
@@ -625,8 +580,9 @@ bool liveScreenActive() {
         case WT_JAMMER:
         case WT_BEACON_SPAM:
         case WT_BLE_JAMMER:
-        case WT_BLE_SPAM:
           return wtPhase == 1;
+        case WT_BLE_SPAM:
+          return false;                     // repaint only every 250 ms
         default:
           return false;
       }
@@ -767,6 +723,9 @@ void handleKey(char key) {
     case MODE_BROWSER_MENU:  handleBrowserMenuKey(key);   break;
     case MODE_BROWSER_PAGE:  handleBrowserPageKey(key);   break;
     case MODE_BROWSER_WIFI:  handleBrowserWifiKey(key);   break;
+    case MODE_BROWSER_WIFI_FAIL: handleBrowserWifiFailKey(key); break;
+    case MODE_BROWSER_NO_WIFI: handleBrowserNoWifiKey(key); break;
+    case MODE_BROWSER_SETTINGS: handleBrowserSettingsKey(key); break;
     case MODE_WIRELESS_TOOL: handleWirelessToolKey(key);  break;
     case MODE_BAD_APPLE:
       if (key == '*') {

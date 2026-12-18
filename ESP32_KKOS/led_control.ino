@@ -42,6 +42,7 @@ enum LedSpeedId : uint8_t {
 };
 
 constexpr uint8_t LED_COLOR_COUNT = 8;
+constexpr uint8_t LED_MENU_COUNT = VISIBLE_ITEMS;
 const uint8_t LED_COLORS[LED_COLOR_COUNT][3] = {
   {255, 255, 255},   // White
   {0,   220, 255},   // Cyan
@@ -303,36 +304,38 @@ void drawLedMenuScreen() {
 
   char line[32];
   snprintf(line, sizeof(line), "1.Mode: %s", ledModeName(ledModeIdx));
-  drawRow(13, line, ledMenuIndex == 0);
+  drawRow(11, line, ledMenuIndex == 0);
 
   snprintf(line, sizeof(line), "2.Color: %s", ledColorName(ledColorIdx));
-  drawRow(22, line, ledMenuIndex == 1);
+  drawRow(20, line, ledMenuIndex == 1);
 
   snprintf(line, sizeof(line), "3.Bright: %u%%", (unsigned)ledBrightPct);
-  drawRow(31, line, ledMenuIndex == 2);
+  drawRow(29, line, ledMenuIndex == 2);
 
   snprintf(line, sizeof(line), "4.Speed: %s", ledSpeedName(ledSpeedIdx));
-  drawRow(40, line, ledMenuIndex == 3);
+  drawRow(38, line, ledMenuIndex == 3);
 
-  drawRow(49, "5.Turn OFF", ledMenuIndex == 4);
+  drawRow(47, "5.Turn OFF", ledMenuIndex == 4);
 
   display.setCursor(0, 57);
   display.print("* back   C change");
 }
 
 void handleLedMenuKey(char key) {
-  if (digitNavEvent(key, 5, &ledMenuIndex, &ledDigitNav, millis())) {
+  if (digitNavEvent(key, LED_MENU_COUNT, &ledMenuIndex, &ledDigitNav,
+                    millis())) {
     key = '#';
   }
 
   switch (key) {
     case 'A':
-      ledMenuIndex = (ledMenuIndex == 0) ? 4 : (uint8_t)(ledMenuIndex - 1);
+      ledMenuIndex = (ledMenuIndex == 0) ? (uint8_t)(LED_MENU_COUNT - 1)
+                                         : (uint8_t)(ledMenuIndex - 1);
       ledDigitNav.lastDigit = 0;
       uiDirty = true;
       break;
     case 'B':
-      ledMenuIndex = (uint8_t)((ledMenuIndex + 1) % 5);
+      ledMenuIndex = (uint8_t)((ledMenuIndex + 1) % LED_MENU_COUNT);
       ledDigitNav.lastDigit = 0;
       uiDirty = true;
       break;

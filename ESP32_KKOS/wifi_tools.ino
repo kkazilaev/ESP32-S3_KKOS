@@ -1033,6 +1033,7 @@ void runWirelessTool(uint8_t tool) {
   wtPhase = 0;
   wtSel = 0;
   wtTop = 0;
+  bleSpamTop = 0;
   apCount = 0;
   scanRunning = false;
   scanDoneMs = 0;

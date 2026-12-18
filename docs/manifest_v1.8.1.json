@@ -1,0 +1,28 @@
+{
+  "name": "KKOS v1.8.1",
+  "version": "1.8.1",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "firmware/v1.8.1/0x0000_bootloader.bin",
+          "offset": 0
+        },
+        {
+          "path": "firmware/v1.8.1/0x8000_partitions.bin",
+          "offset": 32768
+        },
+        {
+          "path": "firmware/v1.8.1/0xe000_boot_app0.bin",
+          "offset": 57344
+        },
+        {
+          "path": "firmware/v1.8.1/0x10000_ESP32_KKOS.bin",
+          "offset": 65536
+        }
+      ]
+    }
+  ]
+}

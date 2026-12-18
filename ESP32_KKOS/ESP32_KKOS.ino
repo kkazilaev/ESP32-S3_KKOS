@@ -67,9 +67,9 @@ extern "C" int ieee80211_raw_frame_sanity_check(int iface, void* frame,
 #endif
 
 // --- Firmware version -------------------------------------------------------
-#define KKOS_VERSION    "v1.8"
+#define KKOS_VERSION    "v1.8.2"
 #define KKOS_CODENAME   "SONIC"
-#define KKOS_BUILD_DATE "16.12.2026"
+#define KKOS_BUILD_DATE "18.12.2026"
 #define KKOS_CHIP       "ESP32 S3"
 
 // --- Pins -------------------------------------------------------------------
@@ -166,6 +166,9 @@ enum UiMode : uint8_t {
   MODE_BROWSER_MENU,
   MODE_BROWSER_PAGE,
   MODE_BROWSER_WIFI,
+  MODE_BROWSER_WIFI_FAIL,
+  MODE_BROWSER_NO_WIFI,
+  MODE_BROWSER_SETTINGS,
   MODE_KEYBOARD,
   MODE_SONIC
 };
@@ -187,10 +190,13 @@ char messageLine2[32];
 // ===========================================================================
 // Wireless Tools shared constants / types
 // ===========================================================================
+// Shared list viewport: every list except Home and About shows at most five
+// rows and scrolls with A/B or digits. Home and About keep their 4-row window.
+constexpr uint8_t VISIBLE_ITEMS = 5;
 constexpr uint8_t WT_WIFI_COUNT = 11;   // 10 tools + Client Discovery
 constexpr uint8_t WT_BLE_COUNT  = 8;
 constexpr uint8_t WT_COUNT      = WT_WIFI_COUNT + WT_BLE_COUNT;
-constexpr uint8_t WT_MENU_ROWS  = 5;
+constexpr uint8_t WT_MENU_ROWS  = VISIBLE_ITEMS;
 constexpr uint8_t AP_MAX        = 24;
 constexpr uint8_t SNIFF_MAX     = 10;
 constexpr uint8_t BS_MAX        = 100;
@@ -364,11 +370,11 @@ volatile int bleAdvStartStatus = -1;
 
 enum BleSpamMode : uint8_t {
   BLE_SPAM_SOUR_APPLE = 0, BLE_SPAM_SWIFT_PAIR, BLE_SPAM_FAST_PAIR,
-  BLE_SPAM_SAMSUNG, BLE_SPAM_OTHER,
+  BLE_SPAM_SAMSUNG, BLE_SPAM_PIXEL_BUDS, BLE_SPAM_OTHER,
   BLE_SPAM_MODE_COUNT
 };
 const char* const BLE_SPAM_NAMES[BLE_SPAM_MODE_COUNT] = {
-  "Sour Apple", "Swift Pair", "Fast Pair", "Samsung", "Other..."
+  "Sour Apple", "Swift Pair", "Fast Pair", "Samsung", "Pixel Buds", "Other..."
 };
 uint8_t bleSpamMode = BLE_SPAM_SOUR_APPLE;
 
@@ -385,6 +391,7 @@ const char* const BLE_OTHER_NAMES[BLE_OTHER_COUNT] = {
 bool    bleSpamOtherMenu = false;
 uint8_t bleOtherProfile = BLE_OTHER_VIVO;
 uint8_t bleOtherSel = 0, bleOtherTop = 0;
+uint8_t bleSpamTop = 0;
 
 // --- BLE Spam Detector ------------------------------------------------------
 struct BleHit {
@@ -517,6 +524,7 @@ void drawHeader(const char* title);
 void printCentered(const char* text, int16_t y, uint8_t size);
 void printFooter(const char* text);
 void drawRow(int16_t y, const char* text, bool selected);
+void drawRowTight(int16_t y, const char* text, bool selected);
 void drawUi();
 void drawHomeScreen();
 void drawSettingsScreen();
@@ -651,6 +659,7 @@ void bleRandomAddress(uint8_t* mac);
 void bleBuildSourApple(uint8_t variant);
 void bleBuildSwiftPair(uint8_t variant);
 void bleBuildFastPair(uint8_t variant);
+void bleBuildPixelBuds(uint8_t variant);
 void bleBuildSamsung(uint8_t variant);
 void bleBuildOther(uint8_t profile, uint8_t variant);
 void bleBuildRandom();
@@ -703,9 +712,15 @@ void browserShutdown();
 void drawBrowserMenuScreen();
 void drawBrowserPageScreen();
 void drawBrowserWifiScreen();
+void drawBrowserWifiFailScreen();
+void drawBrowserNoWifiScreen();
+void drawBrowserSettingsScreen();
 void handleBrowserMenuKey(char key);
 void handleBrowserPageKey(char key);
 void handleBrowserWifiKey(char key);
+void handleBrowserWifiFailKey(char key);
+void handleBrowserNoWifiKey(char key);
+void handleBrowserSettingsKey(char key);
 void browserLoadUrl(const char* url);
 void browserSubmitUrl(const char* url);
 void browserSearch(const char* query);
