@@ -52,6 +52,11 @@
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <freertos/FreeRTOS.h>
+#include <soc/rtc_cntl_reg.h>
+#include <lwip/sockets.h>
+#if __has_include("esp32-hal-tinyusb.h")
+#include "esp32-hal-tinyusb.h"
+#endif
 
 #if __has_include("esp32-hal-rgb-led.h")
 #include "esp32-hal-rgb-led.h"
@@ -67,8 +72,8 @@ extern "C" int ieee80211_raw_frame_sanity_check(int iface, void* frame,
 #endif
 
 // --- Firmware version -------------------------------------------------------
-#define KKOS_VERSION    "v1.8.2"
-#define KKOS_CODENAME   "SONIC"
+#define KKOS_VERSION    "v1.9"
+#define KKOS_CODENAME   "NONE"
 #define KKOS_BUILD_DATE "18.12.2026"
 #define KKOS_CHIP       "ESP32 S3"
 
@@ -170,7 +175,9 @@ enum UiMode : uint8_t {
   MODE_BROWSER_NO_WIFI,
   MODE_BROWSER_SETTINGS,
   MODE_KEYBOARD,
-  MODE_SONIC
+  MODE_SONIC,
+  MODE_NONE,
+  MODE_QUESTION
 };
 
 UiMode mode = MODE_HOME;
@@ -288,6 +295,11 @@ uint8_t wtPhase = 0;
 uint8_t wtSel   = 0;
 uint8_t wtTop   = 0;
 bool    wtWifiOn = false;
+bool    wtScanSetup = false;     // scan-mode chooser before scanning tools
+uint8_t wtScanChoice = 0;        // 0 Classic, 1 Auto Fast
+bool    wtAutoFast = false;      // continuous async scan (5 Hz poll)
+uint32_t wtScanNextMs = 0;
+uint32_t wtAutoPollTicks = 0, wtAutoScanStarts = 0;
 
 // --- Wi-Fi scan -------------------------------------------------------------
 ApInfo  apList[AP_MAX];
@@ -333,6 +345,10 @@ uint32_t radarFrames = 0;
 uint8_t  atkTarget = 0;
 uint8_t  atkRoundRobin = 0;
 uint32_t atkSent = 0, atkErrors = 0, atkLastTx = 0;
+bool     deauthAll = false;
+uint32_t deauthSelMask = 0;
+bool     atkAll = false;
+uint32_t atkMask = 0;
 
 // --- jammer -----------------------------------------------------------------
 uint8_t  jamChoice = 0, jamChannel = 1;
@@ -369,12 +385,13 @@ esp_ble_adv_params_t bleAdvParams;
 volatile int bleAdvStartStatus = -1;
 
 enum BleSpamMode : uint8_t {
-  BLE_SPAM_SOUR_APPLE = 0, BLE_SPAM_SWIFT_PAIR, BLE_SPAM_FAST_PAIR,
-  BLE_SPAM_SAMSUNG, BLE_SPAM_PIXEL_BUDS, BLE_SPAM_OTHER,
+  BLE_SPAM_SOUR_APPLE = 0, BLE_SPAM_SWIFT_PAIR, BLE_SPAM_SAMSUNG,
+  BLE_SPAM_GOOGLE_PIXEL, BLE_SPAM_POPULAR_MIX, BLE_SPAM_OTHER,
   BLE_SPAM_MODE_COUNT
 };
 const char* const BLE_SPAM_NAMES[BLE_SPAM_MODE_COUNT] = {
-  "Sour Apple", "Swift Pair", "Fast Pair", "Samsung", "Pixel Buds", "Other..."
+  "Sour Apple", "Swift Pair", "Samsung", "Google Pixel", "Popular Mix",
+  "Other..."
 };
 uint8_t bleSpamMode = BLE_SPAM_SOUR_APPLE;
 
@@ -538,6 +555,13 @@ void sonicToggleTitle();
 bool sonicTitleIsOn();
 void drawSonicScreen();
 void handleSonicKey(char key);
+void startNoneEffect();
+void drawNoneEffectScreen();
+void handleNoneKey(char key);
+void startQuestionScreen();
+void drawQuestionScreen();
+void enterFlashMode();
+void rebootFromSettings();
 void showMessage(const char* title, const char* line1, const char* line2,
                  UiMode returnMode, uint16_t durationMs);
 void setMode(UiMode newMode);
@@ -597,6 +621,11 @@ void sortApList();
 void buildChannelScores();
 void wifiStartScan();
 bool wifiPollScan();
+bool wtToolHasScanChooser(uint8_t tool);
+void drawScanModeScreen();
+void handleScanModeKey(char key);
+void wtApplyScanModeChoice();
+void serviceAutoFastScan();
 bool wifiSetChannel(uint8_t channel);
 void wifiHopChannel();
 bool wifiStartSniff(uint8_t kind, uint32_t filterMask);
@@ -722,6 +751,7 @@ void handleBrowserWifiFailKey(char key);
 void handleBrowserNoWifiKey(char key);
 void handleBrowserSettingsKey(char key);
 void browserLoadUrl(const char* url);
+void browserService();
 void browserSubmitUrl(const char* url);
 void browserSearch(const char* query);
 void browserWifiPassword(const char* pass);
@@ -1000,7 +1030,7 @@ void setup() {
 
   Serial.println();
   Serial.println("ESP32-S3 KKOS (CC1101 + OLED + WiFi/BLE tools)");
-  Serial.printf("Firmware: KKOS %s\n", KKOS_VERSION);
+  Serial.printf("Firmware: KKOS %s %s\n", KKOS_VERSION, KKOS_CODENAME);
 #ifdef WT_RAW_TX
   Serial.println("RAW TX: sanity-check override ENABLED");
 #else
@@ -1054,6 +1084,7 @@ void loop() {
 
   ledService();
   powerbankKeepAliveService();
+  browserService();
 
   // 3) Painting: static screens only on change, live screens on a fixed clock.
   uiRenderService();

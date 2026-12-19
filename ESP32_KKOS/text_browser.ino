@@ -91,6 +91,29 @@ static float   brWeatherLat = 0.0f;
 static float   brWeatherLon = 0.0f;
 
 // ---------------------------------------------------------------------------
+// Cancelable HTTP job for the browser Loading screen.
+// The request runs in a worker task; loop-side waits still poll the keypad.
+// ---------------------------------------------------------------------------
+struct BrHttpRequest {
+  char url[192];
+  char acceptLang[32];
+  bool https;
+  bool frog;
+  bool ipLookup;
+  uint16_t timeoutMs;
+  volatile int code;
+  volatile uint16_t len;
+};
+
+static BrHttpRequest brHttpReq;
+static WiFiClientSecure brHttpSecure;
+static WiFiClient brHttpPlain;
+static HTTPClient brHttpClient;
+static volatile bool brHttpRunning = false;
+static volatile bool brAbort = false;
+static uint8_t brAbortRoute = 0;        // 0 none, 1 browser menu, 2 settings
+
+// ---------------------------------------------------------------------------
 // On-screen keyboard state
 // ---------------------------------------------------------------------------
 enum KbdPurpose : uint8_t {
@@ -835,83 +858,158 @@ static void browserShowLoading(const char* label) {
   snprintf(small, sizeof(small), "%.21s", p);
   display.setCursor(0, 56);
   display.print(small);
+  display.setCursor(0, 47);
+  display.print("* cancel  D settings");
   display.display();
 }
 
-static bool browserFetchOnce(const char* url, const char* label = nullptr) {
-  bool https = (strncmp(url, "https://", 8) == 0);
+// In selftest builds serial bytes can drive the Loading cancel keys too, so
+// the cancel path is testable over USB serial without physical keys.
+static char browserPollKey() {
+#ifdef WT_RAW_SELFTEST
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '*' || c == 'D') return c;
+  }
+#endif
+  return keypad.getKey();
+}
+
+static void brAbortActiveSocket() {
+  int fd = brHttpSecure.fd();
+  if (fd >= 0) lwip_shutdown(fd, SHUT_RDWR);
+  fd = brHttpPlain.fd();
+  if (fd >= 0) lwip_shutdown(fd, SHUT_RDWR);
+}
+
+// One request in a worker task. The main context paints Loading..., polls the
+// keypad and can shut the socket down immediately on '*' or 'D'.
+static void brHttpTask(void* arg) {
+  (void)arg;
+  BrHttpRequest& j = brHttpReq;
   int code = -1;
-  brLen = 0;
+  uint16_t outLen = 0;
 
-  browserShowLoading(label ? label : url);
+  brHttpClient.setTimeout(j.timeoutMs);
+  brHttpClient.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  brHttpClient.setUserAgent(
+      j.frog ? "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"
+             : "Mozilla/5.0");
+  brHttpClient.addHeader("Accept-Language", j.acceptLang);
+  brHttpClient.addHeader("Accept",
+                         "text/html,application/json;q=0.9,*/*;q=0.8");
 
-  brLoadSiteLang();
-
-  // Clients outlive HTTPClient: its destructor calls client->stop() even
-  // after a failed connect, so construct them before HTTPClient.
-  WiFiClientSecure sc;
-  WiFiClient cl;
-  HTTPClient http;
-  bool ipLookup = (strstr(url, "ipwho.is") || strstr(url, "ip-api.com"));
-  http.setTimeout(ipLookup ? 8000 : 20000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  bool frog = (strstr(url, "frogfind.com") != nullptr);
-  // FrogFind sends modern browsers back to its home page; vintage UA gets
-  // real search results. Weather/geocoding keep the Mozilla/5.0 UA.
-  http.setUserAgent(frog ? "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"
-                         : "Mozilla/5.0");
-  http.addHeader("Accept-Language", brAcceptLanguage());
-  http.addHeader("Accept", "text/html,application/json;q=0.9,*/*;q=0.8");
-
-  if (https) {
-    sc.setInsecure();
-    if (http.begin(sc, url)) {
-      code = http.GET();
-      if (code == 200) {
-        String page = http.getString();
-        size_t n = page.length();
-        if (n > (size_t)(BR_BUF_SIZE - 1)) n = BR_BUF_SIZE - 1;
-        memcpy(brBuf, page.c_str(), n);
-        brBuf[n] = 0;
-        brLen = (uint16_t)n;
+  if (j.https) {
+    brHttpSecure.setInsecure();
+    if (brHttpClient.begin(brHttpSecure, j.url)) {
+      code = brHttpClient.GET();
+      if (code == 200 && !brAbort) {
+        String page = brHttpClient.getString();
+        if (!brAbort) {
+          size_t n = page.length();
+          if (n > (size_t)(BR_BUF_SIZE - 1)) n = BR_BUF_SIZE - 1;
+          memcpy(brBuf, page.c_str(), n);
+          brBuf[n] = 0;
+          outLen = (uint16_t)n;
+        }
       }
-      http.end();
-    }
-    if (code != 200 && frog) {
-      char tlsErr[64];
-      tlsErr[0] = '\0';
-      sc.lastError(tlsErr, sizeof(tlsErr));
-      Serial.printf("BROWSER: https fail code=%d tls=%s, retry http\n", code,
-                    tlsErr);
+      brHttpClient.end();
     }
   } else {
-    if (http.begin(cl, url)) {
-      code = http.GET();
-      if (code == 200) {
-        String page = http.getString();
-        size_t n = page.length();
-        if (n > (size_t)(BR_BUF_SIZE - 1)) n = BR_BUF_SIZE - 1;
-        memcpy(brBuf, page.c_str(), n);
-        brBuf[n] = 0;
-        brLen = (uint16_t)n;
+    if (brHttpClient.begin(brHttpPlain, j.url)) {
+      code = brHttpClient.GET();
+      if (code == 200 && !brAbort) {
+        String page = brHttpClient.getString();
+        if (!brAbort) {
+          size_t n = page.length();
+          if (n > (size_t)(BR_BUF_SIZE - 1)) n = BR_BUF_SIZE - 1;
+          memcpy(brBuf, page.c_str(), n);
+          brBuf[n] = 0;
+          outLen = (uint16_t)n;
+        }
       }
-      http.end();
+      brHttpClient.end();
     }
   }
 
+  j.code = code;
+  j.len = outLen;
+  brHttpSecure.stop();
+  brHttpPlain.stop();
+  brHttpRunning = false;
+  vTaskDelete(NULL);
+}
+
+static bool browserRunHttpRequest() {
+  brAbort = false;
+  brHttpRunning = true;
+  BaseType_t created = xTaskCreatePinnedToCore(
+      brHttpTask, "brhttp", 10240, nullptr, 1, nullptr, 0);
+  if (created != pdPASS) {
+    brHttpRunning = false;
+    Serial.println("BROWSER: HTTP worker create failed");
+    return false;
+  }
+
+  while (brHttpRunning) {
+    char key = browserPollKey();
+    if (key == '*' || key == 'D') {
+      if (!brAbort) {
+        brAbortRoute = (key == 'D') ? 2 : 1;
+        brAbort = true;
+        Serial.printf("BROWSER: cancel key=%c route=%u\n", key,
+                      (unsigned)brAbortRoute);
+      }
+      brAbortActiveSocket();
+    } else if (brAbort) {
+      brAbortActiveSocket();
+    }
+    delay(5);
+  }
+  return !brAbort;
+}
+
+static bool browserFetchOnce(const char* url, const char* label = nullptr) {
+  brLen = 0;
+  if (brAbortRoute) return false;
+
+  browserShowLoading(label ? label : url);
+  brLoadSiteLang();
+
+  bool https = (strncmp(url, "https://", 8) == 0);
+  copyText(brHttpReq.url, sizeof(brHttpReq.url), url);
+  copyText(brHttpReq.acceptLang, sizeof(brHttpReq.acceptLang),
+           brAcceptLanguage());
+  brHttpReq.https = https;
+  brHttpReq.frog = (strstr(url, "frogfind.com") != nullptr);
+  brHttpReq.ipLookup = (strstr(url, "ipwho.is") || strstr(url, "ip-api.com"));
+  brHttpReq.timeoutMs = brHttpReq.ipLookup ? 8000 : 20000;
+  brHttpReq.code = -1;
+  brHttpReq.len = 0;
+
+  bool completed = browserRunHttpRequest();
+  int code = brHttpReq.code;
+  brLen = brHttpReq.len;
   brHttpCode = code;
+  if (!completed || brAbortRoute) {
+    Serial.printf("BROWSER: aborted %s route=%u\n", url,
+                  (unsigned)brAbortRoute);
+    return false;
+  }
+
   bool ok = (code == 200 && brLen > 0);
   Serial.printf("BROWSER: %s -> %d (%u bytes) ip=%s gw=%s\n", url, code,
                 (unsigned)brLen, WiFi.localIP().toString().c_str(),
                 WiFi.gatewayIP().toString().c_str());
   if (!ok) Serial.printf("BROWSER: HTTP fail code=%d (%s)\n", code,
-                         http.errorToString(code).c_str());
+                         brHttpClient.errorToString(code).c_str());
   return ok;
 }
 
 static bool browserFetch(const char* url, const char* label = nullptr) {
+  if (brAbortRoute) return false;
   bool ok = browserFetchOnce(url, label);
-  if (!ok && !strncmp(url, "https://", 8) &&
+  if (!ok && !brAbortRoute && !strncmp(url, "https://", 8) &&
       (strstr(url, "frogfind.com") || strstr(url, "api.open-meteo.com"))) {
     String httpUrl = String("http://") + String(url + 8);
     Serial.printf("BROWSER: retry http %s\n", httpUrl.c_str());
@@ -919,6 +1017,26 @@ static bool browserFetch(const char* url, const char* label = nullptr) {
   }
   return ok;
 }
+
+static void browserFinishCancel() {
+  uint8_t route = brAbortRoute;
+  brAbortRoute = 0;
+  brAbort = false;
+  brStatus[0] = '\0';
+  Serial.printf("BROWSER: cancel complete route=%u\n", (unsigned)route);
+  setMode(MODE_BROWSER_MENU);
+  if (route == 2) enterSettingsMenu();
+}
+
+// Returns true when the current load was cancelled; the caller must stop
+// immediately. Keeps every fetch/weather/geocode failure path from painting
+// a bogus error screen after '*' or 'D'.
+static bool browserCancelled() {
+  if (!brAbortRoute) return false;
+  browserFinishCancel();
+  return true;
+}
+
 
 // Shows the real HTTP status on screen; the menu header keeps a short code
 // so the failure stays visible after the message closes.
@@ -973,6 +1091,7 @@ void browserLoadUrl(const char* url) {
   brLen = 0;
   brPageWeather = false;
   if (!browserFetch(norm)) {
+    if (browserCancelled()) return;
     browserFailMessage("BROWSER", "Load fail", "URL");
     return;
   }
@@ -1264,6 +1383,7 @@ void browserCitySubmit(const char* city) {
   }
 
   if (!browserGeocodeCity(s)) {
+    if (browserCancelled()) return;
     browserFailMessage("WEATHER", "City fail", "C=city");
     return;
   }
@@ -1299,11 +1419,13 @@ static void browserWeatherLoad() {
       brWeatherLat = savedLat;
       brWeatherLon = savedLon;
     } else if (!browserGeocodeCity(savedCity.c_str())) {
+      if (browserCancelled()) return;
       browserFailMessage("WEATHER", "City fail", "C=city");
       return;
     }
   } else {
     if (!browserDetectCity()) {
+      if (browserCancelled()) return;
       Serial.printf("BROWSER: city fail code=%d\n", brHttpCode);
       browserFailMessage("WEATHER", "City fail", "C=city");
       return;
@@ -1316,7 +1438,12 @@ static void browserWeatherLoad() {
            BR_WEATHER_URL_FIELDS);
 
   brLen = 0;
-  if (!browserFetch(url, "Weather") || !weatherParse()) {
+  if (!browserFetch(url, "Weather")) {
+    if (browserCancelled()) return;
+    browserFailMessage("WEATHER", "Weather fail", "");
+    return;
+  }
+  if (!weatherParse()) {
     browserFailMessage("WEATHER", "Weather fail", "");
     return;
   }
@@ -1371,7 +1498,9 @@ static void brForgetSavedWifi() {
 static void browserWifiScan() {
   beginFrame();
   drawHeader("WIFI");
-  printCentered("Scanning...", 23, 2);
+  printCentered("Loading...", 23, 2);
+  display.setCursor(0, 46);
+  display.print("* cancel  D settings");
   display.setCursor(0, 56);
   display.print("Wi-Fi networks");
   display.display();
@@ -1382,7 +1511,30 @@ static void browserWifiScan() {
     return;
   }
 
-  int n = WiFi.scanNetworks();
+  int16_t n = WiFi.scanNetworks(true, true);
+  bool scanStarted = (n == WIFI_SCAN_RUNNING);
+  uint32_t t0 = millis();
+  while (scanStarted && (n == WIFI_SCAN_RUNNING || n == WIFI_SCAN_FAILED)) {
+    if ((uint32_t)(millis() - t0) > 12000u) {
+      WiFi.scanDelete();
+      n = WIFI_SCAN_FAILED;
+      break;
+    }
+    char key = browserPollKey();
+    if (key == '*' || key == 'D') {
+      WiFi.scanDelete();
+      brAbortRoute = (key == 'D') ? 2 : 1;
+      brAbort = false;
+      Serial.printf("BROWSER: scan cancel key=%c route=%u\n", key,
+                    (unsigned)brAbortRoute);
+      browserFinishCancel();
+      return;
+    }
+    delay(20);
+    n = WiFi.scanComplete();
+  }
+  if (n == WIFI_SCAN_RUNNING || n < 0) n = 0;
+
   brApCount = 0;
   for (int i = 0; i < n && brApCount < BR_AP_MAX; i++) {
     String ssid = WiFi.SSID(i);
@@ -1588,6 +1740,12 @@ void enterBrowserMenu() {
   brPageWeather = false;
   setMode(MODE_BROWSER_MENU);
   Serial.println("Browser menu");
+}
+
+void browserService() {
+  // Browser HTTP loads run in a worker task while the caller polls the
+  // keypad; cancellation is handled inside that wait loop. Nothing periodic
+  // is required here.
 }
 
 void browserShutdown() {

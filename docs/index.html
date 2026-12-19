@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3_KKOS v1.8.2 SONIC</title>
+<title>ESP32-S3_KKOS v1.9 NONE</title>
 <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 <style>
   html, body {
@@ -34,15 +34,16 @@
 </head>
 <body>
 <main>
-  <h1>ESP32-S3_KKOS v1.8.2 SONIC</h1>
+  <h1>ESP32-S3_KKOS v1.9 NONE</h1>
   <p>Только для ESP32-S3 / ESP32-S3 only</p>
   <p>Версия прошивки / Firmware version:<br>
   <select id="fw-version">
-    <option value="manifest_v1.8.2.json" selected>v1.8.2 SONIC</option>
+    <option value="manifest_v1.9.json" selected>v1.9 NONE</option>
+    <option value="manifest_v1.8.2.json">v1.8.2 SONIC</option>
     <option value="manifest_v1.8.1.json">v1.8.1 SONIC</option>
     <option value="manifest.json">v1.8 SONIC</option>
   </select></p>
-  <esp-web-install-button id="install" manifest="manifest_v1.8.2.json"></esp-web-install-button>
+  <esp-web-install-button id="install" manifest="manifest_v1.9.json"></esp-web-install-button>
   <p>Chrome or Edge. Bootloader: hold BOOT and press RST.<br>
   Загрузчик: зажмите BOOT и нажмите RST.</p>
 </main>

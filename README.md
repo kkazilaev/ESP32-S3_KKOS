@@ -4,18 +4,18 @@
 
 This firmware works only on ESP32-S3. It does not run on ESP32, ESP32-C3, ESP32-C6 or ESP8266.
 
-Current version: v1.8 (SONIC).
+Current version: v1.9 (NONE).
 
 Author: kkazilaev. Co-authors: DeepSeek (code) and partly Gemini (architecture and prompts).
 
 ## Features
 
 - Sub-Ghz with CC1101: receive, transmit, frequency selection and saved slots.
-- WiFi: access point scanner, channel analyzer, RSSI radar, hidden SSID finder, packet monitor and client tools.
-- Bluetooth LE: scanner, tracker radar, vendor monitor, GATT explorer, beacon reader and test tools.
+- WiFi: access point scanner, channel analyzer, RSSI radar, hidden SSID finder, packet monitor, deauth tools and client tools. Scanners support Classic and Auto Fast (5 Hz) modes. Deauth Attack supports multi-select checkboxes.
+- Bluetooth LE: scanner, tracker radar, vendor monitor, GATT explorer, beacon reader, BLE Spam with 300 ms rotation and test tools.
 - LED Control: built-in RGB LED on GPIO 48.
-- Browser: text pages with T9 input and an on-screen keyboard.
-- Settings on `D`: Powerbank Keep-Alive and About.
+- Browser: text pages with T9 input and an on-screen keyboard. Loading can be cancelled with `*` or `D`.
+- Settings on `D`: Powerbank Keep-Alive, Flash Mode, Reboot and About.
 - Cyrillic to Latin transliteration for Russian WiFi and Bluetooth names.
 
 ## Wiring

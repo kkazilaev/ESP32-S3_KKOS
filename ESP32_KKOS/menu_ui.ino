@@ -29,6 +29,7 @@
 // ---------------------------------------------------------------------------
 bool    homeTitleAlt = false;
 bool    homeTitleBadApple = false;
+bool    homeTitleNone = false;
 static uint8_t  homeEggBuf[4] = {0, 0, 0, 0};
 static uint8_t  homeEggLen = 0;
 static uint32_t homeEggLastMs = 0;
@@ -46,14 +47,21 @@ static uint8_t  homeSonicLen = 0;
 static uint32_t homeSonicLastMs = 0;
 constexpr uint32_t HOME_SONIC_TIMEOUT_MS = 1500;
 
+// Secret 0-1-0-1 sequence: live random ASCII screen, 3 s between presses.
+static uint8_t  homeNoneLen = 0;
+static uint32_t homeNoneLastMs = 0;
+constexpr uint32_t HOME_NONE_TIMEOUT_MS = 3000;
+constexpr char HOME_NONE_CODE[5] = "0101";
+static uint32_t noneFrames = 0;
+
 // When true the home and About headers say SONIC instead of KKOS.
 static bool sonicTitleActive = false;
 static UiMode sonicReturnMode = MODE_HOME;
 static bool sonicWithRing = false;
 static uint32_t sonicFrameStart = 0;
 
-// Settings list size: 1 = PB keep-alive, 2 = About.
-constexpr uint8_t SETTINGS_COUNT = 2;
+// Settings list size: 1 = PB keep-alive, 2 = About, 3 = Flash Mode, 4 = Reboot.
+constexpr uint8_t SETTINGS_COUNT = 4;
 
 // Main menu size: 5 sections (Browser added in v1.8).
 constexpr uint8_t HOME_COUNT = 5;
@@ -272,10 +280,12 @@ constexpr uint8_t HOME_VISIBLE_ROWS = 4;
 static void drawHomeHeader() {
   const char* word = homeTitleBadApple ? "BAD APPLE"
                      : sonicTitleActive ? "SONIC"
+                     : homeTitleNone ? "NONE"
                      : homeTitleAlt ? "KKAZILAEV" : "KKOS";
   printCentered(word, 0, 2);
 
-  if (!homeTitleAlt && !homeTitleBadApple && !sonicTitleActive) {
+  if (!homeTitleAlt && !homeTitleBadApple && !sonicTitleActive &&
+      !homeTitleNone) {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
     display.setCursor(SCREEN_WIDTH - 2 - (int16_t)strlen(KKOS_VERSION) * 6, 0);
@@ -325,11 +335,22 @@ void drawSettingsScreen() {
 
   listWindow(SETTINGS_COUNT, settingsIndex, VISIBLE_ITEMS, &settingsTop);
 
-  char line[32];
-  snprintf(line, sizeof(line), "1.PB Keep-Alive: [%s]",
-           pbKeepAliveEnabled ? "ON" : "OFF");
-  drawRow(11, line, settingsIndex == 0);
-  drawRow(20, "2.About", settingsIndex == 1);
+  for (uint8_t r = 0; r < VISIBLE_ITEMS; r++) {
+    uint8_t idx = (uint8_t)(settingsTop + r);
+    if (idx >= SETTINGS_COUNT) break;
+    char line[32];
+    if (idx == 0) {
+      snprintf(line, sizeof(line), "1.PB Keep-Alive: [%s]",
+               pbKeepAliveEnabled ? "ON" : "OFF");
+    } else if (idx == 1) {
+      strcpy(line, "2.About");
+    } else if (idx == 2) {
+      strcpy(line, "3.Flash Mode");
+    } else {
+      strcpy(line, "4.Reboot");
+    }
+    drawRow(11 + (int16_t)r * 9, line, idx == settingsIndex);
+  }
 
   display.setCursor(0, 57);
   display.print("* / D exit");
@@ -340,18 +361,13 @@ void drawSettingsScreen() {
 //   Header expands once on entry without '#' or random characters; all 4 rows
 //   are visible, A/B moves the cursor.
 // ---------------------------------------------------------------------------
-static const char* const ABOUT_LINES[4] = {
-  "Version: " KKOS_VERSION,
-  "Codename: " KKOS_CODENAME,
-  "Date: " KKOS_BUILD_DATE,
-  "Chip: " KKOS_CHIP
-};
 static uint8_t  aboutSel = 0;
 static uint8_t  aboutHashCount = 0;
 static uint32_t aboutHashLast = 0;
 static DigitNavState aboutDigitNav = {0, 0};
 #ifdef WT_RAW_SELFTEST
 static char aboutLogTitle[20] = "";
+static char aboutLogCodename[32] = "";
 #endif
 
 void enterAboutScreen() {
@@ -362,9 +378,15 @@ void enterAboutScreen() {
   aboutDigitNav.lastMs = 0;
 #ifdef WT_RAW_SELFTEST
   aboutLogTitle[0] = '\0';
+  aboutLogCodename[0] = '\0';
 #endif
-  headerAnimBegin(&aboutAnim, sonicTitleActive ? "SONIC" : "KKOS");
+  headerAnimBegin(&aboutAnim, sonicTitleActive ? "SONIC"
+                            : homeTitleNone ? "NONE" : "KKOS");
   setMode(MODE_ABOUT);
+}
+
+static const char* aboutCodenameText() {
+  return sonicTitleActive ? "SONIC NONE" : "NONE";
 }
 
 static void drawAboutRow(int16_t y, const char* text, bool selected) {
@@ -392,8 +414,20 @@ void drawAboutScreen() {
   printCentered(title, titleSize == 2 ? 0 : 4, titleSize);
   display.drawFastHLine(1, 15, SCREEN_WIDTH - 2, SSD1306_WHITE);
 
+  char row[32];
   for (uint8_t i = 0; i < 4; i++) {
-    drawAboutRow(18 + (int16_t)i * 10, ABOUT_LINES[i], i == aboutSel);
+    if (i == 0) snprintf(row, sizeof(row), "Version: %s", KKOS_VERSION);
+    else if (i == 1) snprintf(row, sizeof(row), "Codename: %s",
+                              aboutCodenameText());
+    else if (i == 2) snprintf(row, sizeof(row), "Date: %s", KKOS_BUILD_DATE);
+    else snprintf(row, sizeof(row), "Chip: %s", KKOS_CHIP);
+#ifdef WT_RAW_SELFTEST
+    if (i == 1 && strcmp(aboutLogCodename, row) != 0) {
+      copyText(aboutLogCodename, sizeof(aboutLogCodename), row);
+      Serial.printf("ABOUT: %s\n", row);
+    }
+#endif
+    drawAboutRow(18 + (int16_t)i * 10, row, i == aboutSel);
   }
 
   display.setCursor(2, 57);
@@ -413,7 +447,11 @@ void handleAboutKey(char key) {
       aboutHashLast = now;
       if (++aboutHashCount >= 3) {
         aboutHashCount = 0;
-        startSonic(MODE_ABOUT, false);
+        if (sonicTitleActive) {
+          startSonic(MODE_ABOUT, false);   // Sonic-left + static '?'
+        } else {
+          startQuestionScreen();           // black screen, large '?'
+        }
       }
     }
     return;
@@ -454,6 +492,7 @@ void sonicToggleTitle() {
   sonicTitleActive = !sonicTitleActive;
   homeTitleAlt = false;
   homeTitleBadApple = false;
+  homeTitleNone = false;
 #ifdef WT_RAW_SELFTEST
   Serial.printf("SONIC: title=%s\n", sonicTitleActive ? "SONIC" : "KKOS");
 #endif
@@ -484,6 +523,66 @@ void handleSonicKey(char key) {
   Serial.printf("SONIC: exit return=%u ring=%d\n", (unsigned)back,
                 sonicWithRing ? 1 : 0);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// NONE easter egg: full-screen 8 x 21 random ASCII, 45 ms frames (size 1).
+// ---------------------------------------------------------------------------
+void startNoneEffect() {
+  sonicTitleActive = false;
+  noneFrames = 0;
+  randomSeed((unsigned long)micros());
+  setMode(MODE_NONE);
+  uiDirty = true;
+#ifdef WT_RAW_SELFTEST
+  Serial.println("NONE: start (0-1-0-1)");
+#endif
+}
+
+void drawNoneEffectScreen() {
+  beginFrame();
+  for (uint8_t row = 0; row < 8; row++) {
+    char line[22];
+    for (uint8_t col = 0; col < 21; col++) {
+      line[col] = (char)random(33, 127);
+    }
+    line[21] = '\0';
+    display.setCursor(0, (int16_t)row * 8);
+    display.print(line);
+  }
+  noneFrames++;
+}
+
+void handleNoneKey(char key) {
+  if (key != '*') return;
+  homeTitleNone = true;
+  homeTitleAlt = false;
+  homeTitleBadApple = false;
+  sonicTitleActive = false;
+  setMode(MODE_HOME);
+  uiDirty = true;
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("NONE: exit title=NONE frames=%lu\n",
+                (unsigned long)noneFrames);
+#endif
+}
+
+// Triple '#' on plain NONE codename: black screen + centered large '?'.
+void startQuestionScreen() {
+  setMode(MODE_QUESTION);
+  uiDirty = true;
+#ifdef WT_RAW_SELFTEST
+  Serial.println("QUESTION: start (size 4)");
+#endif
+}
+
+void drawQuestionScreen() {
+  beginFrame();
+  display.setTextSize(4);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor((SCREEN_WIDTH - 6 * 4) / 2, (SCREEN_HEIGHT - 8 * 4) / 2);
+  display.print("?");
+  display.setTextSize(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +619,8 @@ void drawUi() {
       case MODE_BROWSER_NO_WIFI: drawBrowserNoWifiScreen(); break;
       case MODE_BROWSER_SETTINGS: drawBrowserSettingsScreen(); break;
       case MODE_KEYBOARD:      drawKeyboardScreen();      break;
+      case MODE_NONE:          drawNoneEffectScreen();    break;
+      case MODE_QUESTION:      drawQuestionScreen();      break;
       default:                 drawHomeScreen();          break;
     }
   }
@@ -547,6 +648,9 @@ bool liveScreenActive() {
 
     case MODE_BAD_APPLE:
       return true;
+
+    case MODE_NONE:
+      return true;                          // 45 ms ASCII frames
 
     case MODE_HOME:
       return false;                         // static; redraw only on key events
@@ -594,6 +698,7 @@ bool liveScreenActive() {
 
 uint32_t uiFrameIntervalMs() {
   if (mode == MODE_BAD_APPLE) return BAD_APPLE_FRAME_MS;  // 15 fps video
+  if (mode == MODE_NONE) return 45;                        // random ASCII
   if (mode == MODE_ABOUT) return UI_FRAME_ANIM_MS;
   if (mode == MODE_SONIC) return SONIC_RING_MS;
   if (mode == MODE_WIRELESS_TOOL &&
@@ -684,12 +789,27 @@ void handleKey(char key) {
     return;
   }
 
+  // NONE live effect: '*' exits and retitles to NONE.
+  if (mode == MODE_NONE) {
+    handleNoneKey(key);
+    return;
+  }
+
+  // Large '?' screen: '*' returns to About.
+  if (mode == MODE_QUESTION) {
+    if (key == '*') {
+      setMode(MODE_ABOUT);
+      uiDirty = true;
+    }
+    return;
+  }
+
   // 'D' is global: works from menus, tools, Sub-GHz RX and LED control.
   // On HOME it is first offered to the B-A-D-A sequence; otherwise (or when
   // the sequence is not in progress) it opens Settings as usual.
   if (key == 'D') {
     if (mode == MODE_HOME) {
-      if (homeBadaFeed(key) != 2) handleGlobalSettingsKey();
+      if (homeBadaFeed(key) == 0) handleGlobalSettingsKey();
       return;
     }
     if (mode == MODE_BAD_APPLE) return;   // '*' is the only exit
@@ -809,8 +929,12 @@ bool homeEggFeed(char key) {
   if (!codeA && !codeB) return false;
 
   homeEggLen = 0;
-  sonicTitleActive = false;
+  homeNoneLen = 0;
+  homeSonicLen = 0;
+  homeBadaLen = 0;
+  sonicTitleActive = false;      // any other combo resets codename prefix
   homeTitleBadApple = false;
+  homeTitleNone = false;
   homeTitleAlt = !homeTitleAlt;
   uiDirty = true;
 #ifdef WT_RAW_SELFTEST
@@ -837,7 +961,36 @@ bool homeSonicFeed(char key) {
 
   if (homeSonicLen == 3) {
     homeSonicLen = 0;
+    homeNoneLen = 0;
+    homeEggLen = 0;
+    homeBadaLen = 0;
     startSonic(MODE_HOME, true);
+    return true;
+  }
+  return false;
+}
+
+// 0-1-0-1 on the home screen (3 s between presses): live random ASCII effect.
+bool homeNoneFeed(char key) {
+  if (key < '0' || key > '9') return false;
+
+  uint32_t now = millis();
+  if ((uint32_t)(now - homeNoneLastMs) > HOME_NONE_TIMEOUT_MS) homeNoneLen = 0;
+  homeNoneLastMs = now;
+
+  if (key == HOME_NONE_CODE[homeNoneLen]) {
+    homeNoneLen++;
+  } else {
+    homeNoneLen = (key == '0') ? 1 : 0;
+  }
+
+  if (homeNoneLen == 4) {
+    homeNoneLen = 0;
+    homeEggLen = 0;
+    homeSonicLen = 0;
+    homeBadaLen = 0;
+    sonicTitleActive = false;    // 0-1-0-1 resets codename prefix to NONE
+    startNoneEffect();
     return true;
   }
   return false;
@@ -929,6 +1082,11 @@ int homeBadaFeed(char key) {
 
   if (homeBadaLen == 4) {
     homeBadaLen = 0;
+    homeNoneLen = 0;
+    homeEggLen = 0;
+    homeSonicLen = 0;
+    sonicTitleActive = false;    // B-A-D-A resets codename prefix to NONE
+    homeTitleNone = false;
     startBadApple();
     return 1;
   }
@@ -939,6 +1097,7 @@ int homeBadaFeed(char key) {
 void handleHomeKey(char key) {
   if (homeBadaFeed(key) == 1) return;   // B-A-D-A started the animation
   if (homeSonicFeed(key)) return;       // 7-6-5 ring animation
+  if (homeNoneFeed(key)) return;        // 0-1-0-1 random ASCII effect
   homeEggFeed(key);          // secret title code; never blocks navigation
 
   if (digitNavEvent(key, HOME_COUNT, &homeIndex, &homeDigitNav, millis())) {
@@ -1038,15 +1197,46 @@ void handleGlobalSettingsKey() {
   enterSettingsMenu();
 }
 
+void enterFlashMode() {
+  stopReceiver();
+  wirelessRadioOff();
+  showMessage("FLASH MODE", "BOOTLOADER MODE", "Ready for USB flash",
+              MODE_HOME, 2000);
+  drawUi();
+  Serial.println("Flash Mode: BOOTLOADER MODE / Ready for USB flash");
+  delay(900);
+#if defined(CONFIG_TINYUSB_ENABLED) && CONFIG_TINYUSB_ENABLED
+  usb_persist_restart(RESTART_BOOTLOADER);
+#endif
+  REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+  esp_restart();
+  while (true) delay(1000);
+}
+
+void rebootFromSettings() {
+  stopReceiver();
+  wirelessRadioOff();
+  showMessage("REBOOT", "Rebooting...", "", MODE_HOME, 2000);
+  drawUi();
+  Serial.println("Rebooting...");
+  delay(700);
+  ESP.restart();
+  while (true) delay(1000);
+}
+
 // Run the selected Settings item ('#' or a double tap on its digit).
 void activateSettingsItem() {
   if (settingsIndex == 0) {
     toggleKeepAliveSetting();
-  } else {
+  } else if (settingsIndex == 1) {
     enterAboutScreen();
 #ifdef WT_RAW_SELFTEST
     Serial.println("About screen");
 #endif
+  } else if (settingsIndex == 2) {
+    enterFlashMode();
+  } else {
+    rebootFromSettings();
   }
 }
 

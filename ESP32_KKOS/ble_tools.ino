@@ -21,6 +21,11 @@
 // The controller answers 0x0C "Command Disallowed" to Set Adv Params/Data
 // while advertising is still enabled, so the stop must be acknowledged
 // before a new payload is installed.
+#ifdef WT_RAW_SELFTEST
+uint32_t bleRotGaps = 0, bleRotSumMs = 0;
+uint32_t bleRotMinMs = 0xFFFFFFFFu, bleRotMaxMs = 0;
+#endif
+
 static volatile bool bleAdvStopped = true;
 
 static void bleGapStatusHandler(esp_gap_ble_cb_event_t event,
@@ -306,8 +311,6 @@ void bleBuildOther(uint8_t profile, uint8_t variant) {
 }
 
 const char* bleSpamModeName(uint8_t mode) {
-  // The Fast Pair slot is presented as Popular Mix in v1.8.2.
-  if (mode == BLE_SPAM_FAST_PAIR) return "Popular Mix";
   if (mode >= BLE_SPAM_MODE_COUNT) return "?";
   return BLE_SPAM_NAMES[mode];
 }
@@ -405,15 +408,19 @@ void bleSpamStart() {
 
   bleSent = 0; bleCycles = 0; bleLastCycle = 0;
   bleStartMs = millis(); bleErrors = 0; bleVariant = 0;
+#ifdef WT_RAW_SELFTEST
+  bleRotGaps = 0; bleRotSumMs = 0;
+  bleRotMinMs = 0xFFFFFFFFu; bleRotMaxMs = 0;
+#endif
   bleAdvParams.adv_type = bleSpamAdvType();
 
   switch (bleSpamMode) {
-    case BLE_SPAM_SWIFT_PAIR: bleBuildSwiftPair(0);    break;
-    case BLE_SPAM_FAST_PAIR:  bleBuildPopularMix(0);   break;
-    case BLE_SPAM_SAMSUNG:    bleBuildSamsung(0);      break;
-    case BLE_SPAM_PIXEL_BUDS: bleBuildPixelBuds(0);    break;
-    case BLE_SPAM_OTHER:      bleBuildOther(bleOtherProfile, 0); break;
-    default:                  bleBuildSourApple(0);    break;
+    case BLE_SPAM_SWIFT_PAIR:   bleBuildSwiftPair(0);    break;
+    case BLE_SPAM_SAMSUNG:      bleBuildSamsung(0);      break;
+    case BLE_SPAM_GOOGLE_PIXEL: bleBuildPixelBuds(0);    break;
+    case BLE_SPAM_POPULAR_MIX:  bleBuildPopularMix(0);   break;
+    case BLE_SPAM_OTHER:        bleBuildOther(bleOtherProfile, 0); break;
+    default:                    bleBuildSourApple(0);    break;
   }
 #ifdef WT_RAW_SELFTEST
   Serial.printf("BLE spam start: mode=%s other=%s cid=%02X%02X len=%u\n",
@@ -673,10 +680,20 @@ void serviceBleSpam() {
   if (wtPhase != 1 || !bleReady) return;
 
   uint32_t now = millis();
-  // Non-blocking rotation every 60-80 ms; the raw GAP engine installs a new
+  // Non-blocking rotation every 300 ms; the raw GAP engine installs a new
   // static random MAC and AD payload on every step.
-  uint16_t period = (uint16_t)(60 + (bleCycles % 3) * 10);   // 60..80 ms
-  if ((uint32_t)(now - bleLastCycle) < period) return;
+  if ((uint32_t)(now - bleLastCycle) < 300) return;
+#ifdef WT_RAW_SELFTEST
+  if (bleCycles > 0 && bleLastCycle != 0) {
+    uint32_t gap = (uint32_t)(now - bleLastCycle);
+    bleRotGaps++;
+    bleRotSumMs += gap;
+    if (gap < bleRotMinMs) bleRotMinMs = gap;
+    if (gap > bleRotMaxMs) bleRotMaxMs = gap;
+  }
+#else
+  (void)0;
+#endif
   bleLastCycle = now;
   bleCycles++;
   bleVariant++;
@@ -684,12 +701,12 @@ void serviceBleSpam() {
   bleAdvParams.adv_type = bleSpamAdvType();
 
   switch (bleSpamMode) {
-    case BLE_SPAM_SWIFT_PAIR: bleBuildSwiftPair(bleVariant); break;
-    case BLE_SPAM_FAST_PAIR:  bleBuildPopularMix(bleVariant); break;
-    case BLE_SPAM_SAMSUNG:    bleBuildSamsung(bleVariant);   break;
-    case BLE_SPAM_PIXEL_BUDS: bleBuildPixelBuds(bleVariant); break;
-    case BLE_SPAM_OTHER:      bleBuildOther(bleOtherProfile, bleVariant); break;
-    default:                  bleBuildSourApple(bleVariant); break;
+    case BLE_SPAM_SWIFT_PAIR:   bleBuildSwiftPair(bleVariant); break;
+    case BLE_SPAM_SAMSUNG:      bleBuildSamsung(bleVariant);   break;
+    case BLE_SPAM_GOOGLE_PIXEL: bleBuildPixelBuds(bleVariant); break;
+    case BLE_SPAM_POPULAR_MIX:  bleBuildPopularMix(bleVariant); break;
+    case BLE_SPAM_OTHER:        bleBuildOther(bleOtherProfile, bleVariant); break;
+    default:                    bleBuildSourApple(bleVariant); break;
   }
   bleAdvertiseOnce();
 

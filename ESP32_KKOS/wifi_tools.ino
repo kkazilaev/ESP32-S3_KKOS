@@ -197,6 +197,14 @@ bool wifiStart() {
   return true;
 }
 
+void wifiCancelScan() {
+  if (scanRunning) {
+    esp_wifi_scan_stop();
+    scanRunning = false;
+  }
+  WiFi.scanDelete();
+}
+
 void wirelessRadioOff() {
   bool wasOn = (sniffKind != SNIFF_NONE) || scanRunning || wtWifiOn ||
                webServerStarted || bleReady || bleAdvActive || bleScanActive;
@@ -205,10 +213,9 @@ void wirelessRadioOff() {
   esp_wifi_set_promiscuous_rx_cb(NULL);
   sniffKind = SNIFF_NONE;
 
-  if (scanRunning) {
-    WiFi.scanDelete();
-    scanRunning = false;
-  }
+  wifiCancelScan();
+  wtAutoFast = false;
+  wtScanNextMs = 0;
 
   if (webServerStarted) {
     webServer.stop();
@@ -270,16 +277,16 @@ void wifiStartScan() {
   esp_wifi_set_promiscuous(false);
   sniffKind = SNIFF_NONE;
 
-  if (scanRunning) {
-    WiFi.scanDelete();
-    scanRunning = false;
-  }
-
+  wifiCancelScan();
   scanDoneMs = 0;
   int16_t result = WiFi.scanNetworks(true, true, false, 150);
   if (result == WIFI_SCAN_RUNNING) {
     scanRunning = true;
     scanStartMs = millis();
+#ifdef WT_RAW_SELFTEST
+    Serial.printf("SCAN start: async=%d auto=%d t=%lu\n", 1,
+                  (int)wtAutoFast, (unsigned long)scanStartMs);
+#endif
   } else {
     scanRunning = false;
   }
@@ -289,19 +296,20 @@ bool wifiPollScan() {
   if (!scanRunning) return false;
 
   int16_t result = WiFi.scanComplete();
-  if (result == WIFI_SCAN_RUNNING) {
-    if ((uint32_t)(millis() - scanStartMs) > 10000) {
+  // WiFiScan's own async timeout can fire before the driver delivers the
+  // scan-done callback. Keep waiting for the result instead of throwing the
+  // scan away; only a real overall timeout stops and restarts the radio scan.
+  if (result == WIFI_SCAN_RUNNING || result == WIFI_SCAN_FAILED) {
+    if ((uint32_t)(millis() - scanStartMs) > 12000) {
+#ifdef WT_RAW_SELFTEST
+      Serial.printf("SCAN fail timeout ms=%lu\n",
+                    (unsigned long)(millis() - scanStartMs));
+#endif
+      esp_wifi_scan_stop();
       WiFi.scanDelete();
       scanRunning = false;
       scanDoneMs = millis();
     }
-    return false;
-  }
-
-  if (result < 0) {
-    WiFi.scanDelete();
-    scanRunning = false;
-    scanDoneMs = millis();
     return false;
   }
 
@@ -335,10 +343,96 @@ bool wifiPollScan() {
 
   sortApList();
   buildChannelScores();
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("SCAN done: n=%d ap=%u ms=%lu\n", (int)result,
+                (unsigned)apCount, (unsigned long)(millis() - scanStartMs));
+#endif
 
   if (apCount == 0) wtSel = 0;
   else if (wtSel >= apCount) wtSel = apCount - 1;
   return true;
+}
+
+// Auto Fast mode: keep an async scan running, poll it at a fixed 200 ms
+// (5 Hz) cadence and immediately start the next scan after applying results.
+void serviceAutoFastScan() {
+  if (!wtAutoFast) return;
+
+  uint32_t now = millis();
+  if (wtScanNextMs != 0 &&
+      (uint32_t)(now - wtScanNextMs) < 200u) return;
+  wtScanNextMs = now;
+  wtAutoPollTicks++;
+
+  if (scanRunning) {
+    if (wifiPollScan()) uiDirty = true;
+  }
+  if (!scanRunning) {
+    wifiStartScan();
+    if (scanRunning) wtAutoScanStarts++;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scan-mode chooser (before every AP-scanning Wi-Fi tool except Deauth Attack)
+// ---------------------------------------------------------------------------
+bool wtToolHasScanChooser(uint8_t tool) {
+  return tool == WT_AP_SCAN || tool == WT_CHANNEL_ANALYZER ||
+         tool == WT_RSSI_RADAR || tool == WT_WIFI_CLIENTS;
+}
+
+void drawScanModeScreen() {
+  beginFrame();
+  drawHeader("SCAN MODE");
+  drawRow(11, "1. Classic (Rescan)", wtScanChoice == 0);
+  drawRow(20, "2. Auto Fast (5 Hz)", wtScanChoice == 1);
+  display.setCursor(0, 34);
+  display.print("Auto: async scan / 200ms");
+  printFooter("A/B #run  *exit");
+}
+
+void wtApplyScanModeChoice() {
+  uint8_t tool = wtTool;
+  wtAutoFast = (wtScanChoice == 1);
+  wtScanSetup = false;
+  wtPhase = 0;
+  wtAutoPollTicks = 0;
+  wtAutoScanStarts = 0;
+  wtScanNextMs = 0;
+
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("SCAN MODE: tool=%u choice=%s auto=%d\n", (unsigned)tool,
+                wtScanChoice ? "Auto Fast (5 Hz)" : "Classic (Rescan)",
+                (int)wtAutoFast);
+#endif
+
+  if (tool == WT_CHANNEL_ANALYZER) {
+    wtChanPurpose = 0;
+    wtChanCursor = 0;
+    // Channel selection stays phase 0; scanning begins after '# run'.
+  } else if (tool == WT_AP_SCAN || tool == WT_RSSI_RADAR ||
+             tool == WT_WIFI_CLIENTS) {
+    wifiStartScan();
+  }
+  uiDirty = true;
+}
+
+void handleScanModeKey(char key) {
+  if (key == 'A') {
+    wtScanChoice = 0;
+    uiDirty = true;
+  } else if (key == 'B') {
+    wtScanChoice = 1;
+    uiDirty = true;
+  } else if (key == '1') {
+    wtScanChoice = 0;
+    wtApplyScanModeChoice();
+  } else if (key == '2') {
+    wtScanChoice = 1;
+    wtApplyScanModeChoice();
+  } else if (key == '#') {
+    wtApplyScanModeChoice();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +460,8 @@ bool wifiStartSniff(uint8_t kind, uint32_t filterMask) {
   if (!wifiStart()) return false;
 
   esp_wifi_set_promiscuous(false);
+  wifiCancelScan();
+  sniffKind = SNIFF_NONE;
 
   wifi_promiscuous_filter_t filter;
   filter.filter_mask = filterMask;
@@ -833,48 +929,58 @@ void drawDeauthAttackScreen() {
 
       char line[32];
       if (index == 0) {
-        strcpy(line, ">> ALL NETWORKS");
+        snprintf(line, sizeof(line), "[%c] ALL NETWORKS",
+                 deauthAll ? 'x' : ' ');
       } else {
         uint8_t apIndex = (uint8_t)(index - 1);
-        char ssid[13];
+        bool ticked = deauthAll ||
+                      (deauthSelMask & (1u << apIndex)) != 0;
+        char ssid[11];
         if (apList[apIndex].ssid[0] != '\0') {
-          strncpy(ssid, apList[apIndex].ssid, 12);
-          ssid[12] = '\0';
+          strncpy(ssid, apList[apIndex].ssid, 9);
+          ssid[9] = '\0';
         } else {
           strcpy(ssid, "<hidden>");
         }
-        snprintf(line, sizeof(line), "%-12s c%u%d", ssid,
-                 (unsigned)apList[apIndex].channel, (int)apList[apIndex].rssi);
+        snprintf(line, sizeof(line), "[%c]%.9s c%u %d",
+                 ticked ? 'x' : ' ', ssid,
+                 (unsigned)apList[apIndex].channel,
+                 (int)apList[apIndex].rssi);
       }
       drawRow(11 + (int16_t)r * 9, line, index == wtSel);
     }
-    printFooter("A/B  #attack  *exit");
+    printFooter("A/B C #run *exit");
     return;
   }
 
   drawHeader("DEAUTH ATTACK");
 
-  char line[32];
-  if (atkTarget == 0) {
-    strcpy(line, "Target: ALL");
-  } else {
-    uint8_t index = (uint8_t)(atkTarget - 1);
-    if (index < apCount && apList[index].ssid[0] != '\0') {
-      snprintf(line, sizeof(line), "T: %.16s", apList[index].ssid);
-    } else {
-      strcpy(line, "T: hidden");
+  uint8_t targets = 0;
+  if (atkAll) targets = apCount;
+  else {
+    for (uint8_t i = 0; i < apCount; i++) {
+      if (atkMask & (1u << i)) targets++;
     }
   }
+
+  char line[32];
+  snprintf(line, sizeof(line), "Targets: %u", (unsigned)targets);
   display.setCursor(0, 12); display.print(line);
 
-  if (atkTarget == 0) {
+  if (atkAll) {
     strcpy(line, "BSSID: all");
   } else {
-    uint8_t index = (uint8_t)(atkTarget - 1);
-    char mac[16];
-    if (index < apCount) macToText(apList[index].bssid, mac, sizeof(mac), true);
-    else strcpy(mac, "------------");
-    snprintf(line, sizeof(line), "BSSID %s", mac);
+    uint8_t only = 0, onlyCount = 0;
+    for (uint8_t i = 0; i < apCount; i++) {
+      if (atkMask & (1u << i)) { only = i; onlyCount++; }
+    }
+    if (onlyCount == 1) {
+      char mac[16];
+      macToText(apList[only].bssid, mac, sizeof(mac), true);
+      snprintf(line, sizeof(line), "BSSID %s", mac);
+    } else {
+      strcpy(line, "BSSID: multi");
+    }
   }
   display.setCursor(0, 22); display.print(line);
 
@@ -998,6 +1104,7 @@ void resetWirelessCounters() {
   radarRssi = -127; radarMin = -127; radarMax = -127; radarFrames = 0;
 
   atkSent = 0; atkErrors = 0; atkRoundRobin = 0; atkLastTx = 0;
+  atkAll = false; atkMask = 0;
 
   jamSent = 0; jamErrors = 0; jamLastTx = 0; jamStartMs = 0;
   jamFps = 0; jamFpsFrames = 0; jamFpsTick = 0;
@@ -1007,6 +1114,10 @@ void resetWirelessCounters() {
 
   bleSent = 0; bleCycles = 0; bleLastCycle = 0; bleStartMs = 0;
   bleErrors = 0;
+#ifdef WT_RAW_SELFTEST
+  bleRotGaps = 0; bleRotSumMs = 0;
+  bleRotMinMs = 0xFFFFFFFFu; bleRotMaxMs = 0;
+#endif
 
   sniffClear();
 }
@@ -1037,6 +1148,16 @@ void runWirelessTool(uint8_t tool) {
   apCount = 0;
   scanRunning = false;
   scanDoneMs = 0;
+  wtScanSetup = wtToolHasScanChooser(tool);
+  wtScanChoice = 0;
+  wtAutoFast = false;
+  wtAutoPollTicks = 0;
+  wtAutoScanStarts = 0;
+  wtScanNextMs = 0;
+  deauthAll = false;
+  deauthSelMask = 0;
+  atkAll = false;
+  atkMask = 0;
   resetWirelessCounters();
 
   wtRngState = (uint32_t)millis() ^ 0xA5A5A5A5u;
@@ -1048,8 +1169,13 @@ void runWirelessTool(uint8_t tool) {
   switch (tool) {
     case WT_AP_SCAN:
     case WT_RSSI_RADAR:
-    case WT_DEAUTH_ATTACK:
     case WT_WIFI_CLIENTS:
+      if (!wtScanSetup) {
+        wifiStartScan();
+      }
+      break;
+
+    case WT_DEAUTH_ATTACK:
       wifiStartScan();
       break;
 
@@ -1136,7 +1262,12 @@ void deauthAttackStart() {
     return;
   }
 
-  atkTarget = wtSel;
+  uint32_t valid = (apCount >= 32) ? 0xFFFFFFFFu : ((1u << apCount) - 1u);
+  uint32_t mask = deauthAll ? valid : (deauthSelMask & valid);
+  if (mask == 0) return;
+
+  atkAll = deauthAll;
+  atkMask = mask;
   atkSent = 0; atkErrors = 0; atkRoundRobin = 0; atkLastTx = 0;
 
   if (!wifiStart()) return;
@@ -1146,6 +1277,10 @@ void deauthAttackStart() {
 
   wtPhase = 1;
   uiDirty = true;
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("DEAUTH attack start: all=%d mask=0x%06lX aps=%u\n",
+                (int)atkAll, (unsigned long)atkMask, (unsigned)apCount);
+#endif
 }
 
 void jammerStart() {
@@ -1286,11 +1421,27 @@ void handleDeauthDetectorKey(char key) {
 
 void handleDeauthAttackKey(char key) {
   if (wtPhase == 0) {
+    if (wtSel > apCount) wtSel = apCount;
     if (key == 'A') {
       if (wtSel > 0) wtSel--;
       uiDirty = true;
     } else if (key == 'B') {
       if (wtSel < apCount) wtSel++;
+      uiDirty = true;
+    } else if (key == 'C') {
+      if (wtSel == 0) {
+        deauthAll = !deauthAll;
+      } else if (wtSel <= apCount) {
+        uint32_t bit = (1u << (wtSel - 1));
+        if (deauthAll) {
+          uint32_t valid = (apCount >= 32) ? 0xFFFFFFFFu
+                                           : ((1u << apCount) - 1u);
+          deauthAll = false;
+          deauthSelMask = valid ^ bit;
+        } else {
+          deauthSelMask ^= bit;
+        }
+      }
       uiDirty = true;
     } else if (key == '#') {
       deauthAttackStart();
@@ -1371,6 +1522,11 @@ void handleWirelessToolKey(char key) {
     return;
   }
 
+  if (wtScanSetup) {
+    handleScanModeKey(key);
+    return;
+  }
+
   switch (wtTool) {
     case WT_AP_SCAN:          handleApScanKey(key);          break;
     case WT_CHANNEL_ANALYZER:
@@ -1405,6 +1561,10 @@ void handleWirelessToolKey(char key) {
 // Background services
 // ---------------------------------------------------------------------------
 void serviceApScan() {
+  if (wtAutoFast) {
+    serviceAutoFastScan();
+    return;
+  }
   if (scanRunning) {
     if (wifiPollScan()) uiDirty = true;
     return;
@@ -1505,15 +1665,22 @@ void serviceDeauthAttack() {
     return;
   }
 
-  for (uint8_t n = 0; n < 4; n++) {
-    uint8_t index = 0;
-    if (atkTarget == 0) {
-      index = (uint8_t)(atkRoundRobin % apCount);
-      atkRoundRobin++;
-    } else {
-      index = (uint8_t)(atkTarget - 1);
-      if (index >= apCount) break;
+  uint8_t selected[AP_MAX];
+  uint8_t selectedCount = 0;
+  for (uint8_t i = 0; i < apCount; i++) {
+    if (atkAll || (atkMask & (1u << i))) {
+      selected[selectedCount++] = i;
     }
+  }
+  if (selectedCount == 0) {
+    wtPhase = 0;
+    uiDirty = true;
+    return;
+  }
+
+  for (uint8_t n = 0; n < 4; n++) {
+    uint8_t index = selected[atkRoundRobin % selectedCount];
+    atkRoundRobin++;
 
     if ((atkSent & 1) == 0) sendDeauthFrame(apList[index].bssid,
                                            apList[index].channel);
@@ -1625,6 +1792,7 @@ void serviceBeaconSpam() {
 
 void serviceWireless() {
   if (mode != MODE_WIRELESS_TOOL) return;
+  if (wtScanSetup) return;
 
   switch (wtTool) {
     case WT_AP_SCAN:          serviceApScan();          break;
@@ -1660,6 +1828,10 @@ void serviceWireless() {
 // Tool screen dispatcher
 // ---------------------------------------------------------------------------
 void drawWirelessToolScreen() {
+  if (wtScanSetup) {
+    drawScanModeScreen();
+    return;
+  }
   switch (wtTool) {
     case WT_AP_SCAN:          drawApScanScreen();           break;
     case WT_CHANNEL_ANALYZER:
@@ -2436,8 +2608,25 @@ static bool stWaitAps(uint32_t maxMs) {
 static void stWifiToolTest() {
   Serial.println("--- WIFI TOOLS E2E ---");
 
+  // Scan-mode chooser: verify Auto Fast starts async scans at 5 Hz.
+  runWirelessTool(WT_AP_SCAN);
+  Serial.printf("scan chooser active=%d\n", (int)wtScanSetup);
+  handleWirelessToolKey('2');
+  stServiceFor(8000);
+  Serial.printf("SCAN auto-fast ticks=%lu starts=%lu ap=%u\n",
+                (unsigned long)wtAutoPollTicks,
+                (unsigned long)wtAutoScanStarts, (unsigned)apCount);
+  wirelessExitToolToMenu();
+  stServiceFor(200);
+
   for (uint8_t t = 0; t <= WT_BEACON_SPAM; t++) {
     runWirelessTool(t);
+
+    if (wtScanSetup) {
+      Serial.printf("  scan chooser tool=%u -> Classic\n", (unsigned)t);
+      handleWirelessToolKey('1');
+      if (t == WT_CHANNEL_ANALYZER) handleWirelessToolKey('#');
+    }
 
     bool needsAps = (t == WT_AP_SCAN || t == WT_CHANNEL_ANALYZER ||
                      t == WT_RSSI_RADAR || t == WT_DEAUTH_ATTACK);
@@ -2449,8 +2638,19 @@ static void stWifiToolTest() {
       stServiceFor(2000);
     }
     if (t == WT_DEAUTH_ATTACK && apCount > 0) {
+      wtSel = 1;
+      handleWirelessToolKey('C');
+      if (apCount > 1) {
+        wtSel = 2;
+        handleWirelessToolKey('C');
+      }
+      Serial.printf("  deauth checkboxes mask=0x%06lX all=%d\n",
+                    (unsigned long)deauthSelMask, (int)deauthAll);
       handleWirelessToolKey('#');
+      Serial.printf("  deauth start all=%d mask=0x%06lX phase=%u\n",
+                    (int)atkAll, (unsigned long)atkMask, (unsigned)wtPhase);
       stServiceFor(2000);
+      handleWirelessToolKey('#');
     }
     if (t == WT_JAMMER || t == WT_BEACON_SPAM) {
       handleWirelessToolKey('#');
@@ -2507,6 +2707,22 @@ static void stBleToolTest() {
       stServiceFor(500);
       handleWirelessToolKey('#');
       stServiceFor(2500);
+      if (t == WT_BLE_SPAM) {
+        uint32_t elapsed = millis() - bleStartMs;
+        uint32_t avgGap = bleRotGaps ? (bleRotSumMs / bleRotGaps) : 0;
+        uint32_t minGap = bleRotGaps ? bleRotMinMs : 0;
+        uint32_t maxGap = bleRotGaps ? bleRotMaxMs : 0;
+        Serial.printf("BLE spam rotation: mode=%s cycles=%lu elapsed=%lu ms "
+                      "gaps=%lu avg=%lu min=%lu max=%lu ms "
+                      "order=%s,%s,%s,%s,%s,%s\n",
+                      BLE_SPAM_NAMES[bleSpamMode], (unsigned long)bleCycles,
+                      (unsigned long)elapsed, (unsigned long)bleRotGaps,
+                      (unsigned long)avgGap, (unsigned long)minGap,
+                      (unsigned long)maxGap,
+                      BLE_SPAM_NAMES[0], BLE_SPAM_NAMES[1], BLE_SPAM_NAMES[2],
+                      BLE_SPAM_NAMES[3], BLE_SPAM_NAMES[4],
+                      BLE_SPAM_NAMES[5]);
+      }
     } else {
       stServiceFor(6000);
       if (t == WT_BLE_TRACKER && bleDevCount > 0) {
@@ -2626,6 +2842,32 @@ void rawTxSelfTest() {
 
   wirelessRadioOff();
   goMain();
+
+  // Test-build helper: if the board has saved browser Wi-Fi credentials,
+  // reconnect so HTTP Loading cancellation can be checked over serial keys.
+  {
+    Preferences wp;
+    if (wp.begin("kkos_cfg", true)) {
+      String ssid = wp.getString("wifi_ssid", "");
+      String pass = wp.getString("wifi_pass", "");
+      wp.end();
+      if (ssid.length() > 0) {
+        Serial.printf("ST WIFI saved ssid=%s\n", ssid.c_str());
+        if (wifiStart()) {
+          WiFi.begin(ssid.c_str(), pass.c_str());
+          uint32_t t0 = millis();
+          while (WiFi.status() != WL_CONNECTED &&
+                 (uint32_t)(millis() - t0) < 8000) delay(100);
+          Serial.printf("ST WIFI connected=%d ip=%s\n",
+                        WiFi.status() == WL_CONNECTED ? 1 : 0,
+                        WiFi.localIP().toString().c_str());
+        }
+      } else {
+        Serial.println("ST WIFI: no saved creds");
+      }
+    }
+  }
+
   Serial.println("=== SELFTEST END (serial key mode) ===");
 }
 #endif
