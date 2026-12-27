@@ -2322,6 +2322,12 @@ void handleClientsKey(char key) {
 #ifdef WT_RAW_SELFTEST
 
 void stPollSerialKeys() {
+  // Test build only: keep USB-Serial/JTAG OUT RX armed. The USB modem
+  // PHY-route helpers mask all controller interrupts, so re-arm the CDC
+  // receive path on every poll before reading host keys.
+  usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY |
+                                   USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT |
+                                   USB_SERIAL_JTAG_INTR_BUS_RESET);
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\r' || c == '\n' || c == ' ') continue;
@@ -2839,6 +2845,8 @@ void rawTxSelfTest() {
   stWifiToolTest();
   stBleToolTest();
   stBrowserTest();
+  stEggModelTest();
+  um_SelfTest();
 
   wirelessRadioOff();
   goMain();

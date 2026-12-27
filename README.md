@@ -4,7 +4,7 @@
 
 This firmware works only on ESP32-S3. It does not run on ESP32, ESP32-C3, ESP32-C6 or ESP8266.
 
-Current version: v1.9 (NONE).
+Current version: v1.10 (USB).
 
 Author: kkazilaev. Co-authors: DeepSeek (code) and partly Gemini (architecture and prompts).
 
@@ -15,6 +15,7 @@ Author: kkazilaev. Co-authors: DeepSeek (code) and partly Gemini (architecture a
 - Bluetooth LE: scanner, tracker radar, vendor monitor, GATT explorer, beacon reader, BLE Spam with 300 ms rotation and test tools.
 - LED Control: built-in RGB LED on GPIO 48.
 - Browser: text pages with T9 input and an on-screen keyboard. Loading can be cancelled with `*` or `D`.
+- USB Modem: the board works as a USB network adapter (RNDIS or NCM) with DPI OFF / Split / SNI modes, Random and Manual MAC selection, and Wi-Fi uplink sharing.
 - Settings on `D`: Powerbank Keep-Alive, Flash Mode, Reboot and About.
 - Cyrillic to Latin transliteration for Russian WiFi and Bluetooth names.
 

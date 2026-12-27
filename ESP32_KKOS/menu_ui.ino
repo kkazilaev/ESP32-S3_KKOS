@@ -23,13 +23,19 @@
 // sonic_data.h: reference-based 1-bit Sonic art, static '?' and 4 ring frames.
 #include "sonic_data.h"
 
+// usb_data.h: rotating USB trident frames and static crossed USB art.
+#include "usb_data.h"
+
 // ---------------------------------------------------------------------------
-// Home screen title + secret code state
+// Home screen title + secret codename state
 //   1-2-0-4 or 2-0-1-1 toggles "KKOS" <-> "KKAZILAEV".
+//   eggSonicActive / eggNoneActive are independent overlays on codename USB.
 // ---------------------------------------------------------------------------
 bool    homeTitleAlt = false;
 bool    homeTitleBadApple = false;
-bool    homeTitleNone = false;
+bool    homeTitleUsb = false;
+bool    eggSonicActive = false;
+bool    eggNoneActive = false;
 static uint8_t  homeEggBuf[4] = {0, 0, 0, 0};
 static uint8_t  homeEggLen = 0;
 static uint32_t homeEggLastMs = 0;
@@ -54,17 +60,29 @@ constexpr uint32_t HOME_NONE_TIMEOUT_MS = 3000;
 constexpr char HOME_NONE_CODE[5] = "0101";
 static uint32_t noneFrames = 0;
 
-// When true the home and About headers say SONIC instead of KKOS.
-static bool sonicTitleActive = false;
+// Secret 8-7-2 sequence on the home screen: USB screen, 2 s timeout.
+static uint8_t  homeUsbLen = 0;
+static uint32_t homeUsbLastMs = 0;
+constexpr uint32_t HOME_USB_TIMEOUT_MS = 2000;
+constexpr char HOME_USB_CODE[4] = "872";
+
+// Sonic screen state (ring / qmark / base).
 static UiMode sonicReturnMode = MODE_HOME;
 static bool sonicWithRing = false;
+static bool sonicWithQMark = true;
 static uint32_t sonicFrameStart = 0;
+
+// USB egg screen state: rotating frames or static crossed icon.
+static UiMode usbEggReturnMode = MODE_HOME;
+static bool usbEggRotating = false;
+static bool usbEggToggleHomeTitle = false;
+static uint32_t usbEggFrameStart = 0;
 
 // Settings list size: 1 = PB keep-alive, 2 = About, 3 = Flash Mode, 4 = Reboot.
 constexpr uint8_t SETTINGS_COUNT = 4;
 
-// Main menu size: 5 sections (Browser added in v1.8).
-constexpr uint8_t HOME_COUNT = 5;
+// Main menu size: 6 sections (USB Modem added in v1.9.1, updated in v1.10).
+constexpr uint8_t HOME_COUNT = 6;
 
 // ---------------------------------------------------------------------------
 // Animated header state
@@ -277,15 +295,74 @@ void headerAnimText(HeaderAnimState* s, char* out, size_t outSize) {
 // ---------------------------------------------------------------------------
 constexpr uint8_t HOME_VISIBLE_ROWS = 4;
 
+static const char* homeHeaderText() {
+  if (homeTitleBadApple) return "BAD APPLE";
+  if (eggSonicActive) return "SONIC";
+  if (eggNoneActive) return "NONE";
+  if (homeTitleUsb) return "USB";
+  if (homeTitleAlt) return "KKAZILAEV";
+  return "KKOS";
+}
+
+static const char* aboutHeaderText() {
+  if (eggSonicActive) return "SONIC";
+  if (eggNoneActive) return "NONE";
+  return "USB";
+}
+
+static const char* aboutCodenameText() {
+  if (eggSonicActive && eggNoneActive) return "SONIC NONE";
+  if (eggSonicActive) return "SONIC";
+  if (eggNoneActive) return "NONE";
+  return KKOS_CODENAME;                  // USB
+}
+
+#ifdef WT_RAW_SELFTEST
+// Pure state-model check: headers/codename for default, NONE, SONIC, both and
+// USB title states. Restores the incoming flags so boot continues untouched.
+void stEggModelTest() {
+  bool sAlt = homeTitleAlt, sBad = homeTitleBadApple, sUsb = homeTitleUsb;
+  bool sSonic = eggSonicActive, sNone = eggNoneActive;
+
+  homeTitleAlt = false; homeTitleBadApple = false; homeTitleUsb = false;
+  eggSonicActive = false; eggNoneActive = false;
+  bool base = strcmp(homeHeaderText(), "KKOS") == 0 &&
+              strcmp(aboutHeaderText(), "USB") == 0 &&
+              strcmp(aboutCodenameText(), "USB") == 0;
+
+  eggNoneActive = true; eggSonicActive = false;
+  bool none = strcmp(homeHeaderText(), "NONE") == 0 &&
+              strcmp(aboutHeaderText(), "NONE") == 0 &&
+              strcmp(aboutCodenameText(), "NONE") == 0;
+
+  eggSonicActive = true; eggNoneActive = false;
+  bool sonic = strcmp(homeHeaderText(), "SONIC") == 0 &&
+               strcmp(aboutHeaderText(), "SONIC") == 0 &&
+               strcmp(aboutCodenameText(), "SONIC") == 0;
+
+  eggSonicActive = true; eggNoneActive = true;
+  bool both = strcmp(homeHeaderText(), "SONIC") == 0 &&
+              strcmp(aboutHeaderText(), "SONIC") == 0 &&
+              strcmp(aboutCodenameText(), "SONIC NONE") == 0;
+
+  eggSonicActive = false; eggNoneActive = false; homeTitleUsb = true;
+  bool usb = strcmp(homeHeaderText(), "USB") == 0 &&
+             strcmp(aboutHeaderText(), "USB") == 0 &&
+             strcmp(aboutCodenameText(), "USB") == 0;
+
+  homeTitleAlt = sAlt; homeTitleBadApple = sBad; homeTitleUsb = sUsb;
+  eggSonicActive = sSonic; eggNoneActive = sNone;
+  Serial.printf("ST EGGS state model: base=%d none=%d sonic=%d both=%d "
+                "usb=%d\n", (int)base, (int)none, (int)sonic, (int)both,
+                (int)usb);
+}
+#endif
+
 static void drawHomeHeader() {
-  const char* word = homeTitleBadApple ? "BAD APPLE"
-                     : sonicTitleActive ? "SONIC"
-                     : homeTitleNone ? "NONE"
-                     : homeTitleAlt ? "KKAZILAEV" : "KKOS";
+  const char* word = homeHeaderText();
   printCentered(word, 0, 2);
 
-  if (!homeTitleAlt && !homeTitleBadApple && !sonicTitleActive &&
-      !homeTitleNone) {
+  if (strcmp(word, "KKOS") == 0) {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
     display.setCursor(SCREEN_WIDTH - 2 - (int16_t)strlen(KKOS_VERSION) * 6, 0);
@@ -310,7 +387,7 @@ void drawHomeScreen() {
 #endif
 
   static const char* const HOME_EN[HOME_COUNT] = {
-    "Sub-Ghz", "WiFi", "Bluetooth", "LED Control", "Browser"
+    "Sub-Ghz", "WiFi", "Bluetooth", "LED Control", "Browser", "USB Modem"
   };
 
   for (uint8_t r = 0; r < HOME_VISIBLE_ROWS; r++) {
@@ -380,13 +457,8 @@ void enterAboutScreen() {
   aboutLogTitle[0] = '\0';
   aboutLogCodename[0] = '\0';
 #endif
-  headerAnimBegin(&aboutAnim, sonicTitleActive ? "SONIC"
-                            : homeTitleNone ? "NONE" : "KKOS");
+  headerAnimBegin(&aboutAnim, aboutHeaderText());
   setMode(MODE_ABOUT);
-}
-
-static const char* aboutCodenameText() {
-  return sonicTitleActive ? "SONIC NONE" : "NONE";
 }
 
 static void drawAboutRow(int16_t y, const char* text, bool selected) {
@@ -447,10 +519,14 @@ void handleAboutKey(char key) {
       aboutHashLast = now;
       if (++aboutHashCount >= 3) {
         aboutHashCount = 0;
-        if (sonicTitleActive) {
-          startSonic(MODE_ABOUT, false);   // Sonic-left + static '?'
+        if (eggSonicActive && eggNoneActive) {
+          startSonic(MODE_ABOUT, false, true);   // Sonic-left + static '?'
+        } else if (eggSonicActive) {
+          startSonic(MODE_ABOUT, false, false);  // Sonic art only, no ring/?
+        } else if (eggNoneActive) {
+          startQuestionScreen();                 // black screen, large '?'
         } else {
-          startQuestionScreen();           // black screen, large '?'
+          startUsbEgg(MODE_ABOUT, false, false); // static crossed USB
         }
       }
     }
@@ -477,29 +553,31 @@ void handleAboutKey(char key) {
 //   !withRing: art + static '?' at cx=102, cy=34.
 //    withRing: art + rotating ring at the same centre (0/45/90/135, 130 ms).
 // ---------------------------------------------------------------------------
-void startSonic(UiMode returnMode, bool withRing) {
+void startSonic(UiMode returnMode, bool withRing, bool withQMark) {
   sonicReturnMode = returnMode;
   sonicWithRing = withRing;
+  sonicWithQMark = withQMark;
   sonicFrameStart = millis();
   setMode(MODE_SONIC);
 #ifdef WT_RAW_SELFTEST
-  Serial.printf("SONIC: mode=%s return=%u\n", withRing ? "RING" : "QMARK",
+  Serial.printf("SONIC: mode=%s return=%u\n",
+                withRing ? "RING" : (withQMark ? "QMARK" : "BASE"),
                 (unsigned)returnMode);
 #endif
 }
 
 void sonicToggleTitle() {
-  sonicTitleActive = !sonicTitleActive;
+  eggSonicActive = !eggSonicActive;
   homeTitleAlt = false;
   homeTitleBadApple = false;
-  homeTitleNone = false;
 #ifdef WT_RAW_SELFTEST
-  Serial.printf("SONIC: title=%s\n", sonicTitleActive ? "SONIC" : "KKOS");
+  Serial.printf("SONIC: title=%s codename=%s\n",
+                eggSonicActive ? "SONIC" : "USB", aboutCodenameText());
 #endif
 }
 
 bool sonicTitleIsOn() {
-  return sonicTitleActive;
+  return eggSonicActive;
 }
 
 void drawSonicScreen() {
@@ -507,8 +585,10 @@ void drawSonicScreen() {
     uint8_t frame = (uint8_t)(((uint32_t)(millis() - sonicFrameStart) /
                                SONIC_RING_MS) % SONIC_RING_FRAMES);
     memcpy_P(display.getBuffer(), SONIC_RING[frame], SONIC_BYTES);
-  } else {
+  } else if (sonicWithQMark) {
     memcpy_P(display.getBuffer(), SONIC_QMARK, SONIC_BYTES);
+  } else {
+    memcpy_P(display.getBuffer(), SONIC_BASE, SONIC_BYTES);
   }
 }
 
@@ -520,8 +600,54 @@ void handleSonicKey(char key) {
   setMode(back);
   uiDirty = true;
 #ifdef WT_RAW_SELFTEST
-  Serial.printf("SONIC: exit return=%u ring=%d\n", (unsigned)back,
-                sonicWithRing ? 1 : 0);
+  Serial.printf("SONIC: exit return=%u ring=%d codename=%s\n", (unsigned)back,
+                sonicWithRing ? 1 : 0, aboutCodenameText());
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// USB easter egg: 8-7-2 rotating trident, About Codename USB static crossed.
+// ---------------------------------------------------------------------------
+void startUsbEgg(UiMode returnMode, bool rotating, bool toggleHomeTitle) {
+  usbEggReturnMode = returnMode;
+  usbEggRotating = rotating;
+  usbEggToggleHomeTitle = toggleHomeTitle;
+  usbEggFrameStart = millis();
+  setMode(rotating ? MODE_USB_EGG : MODE_USB_CROSSED);
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("USB EGG: mode=%s return=%u toggle=%d\n",
+                rotating ? "RING" : "CROSSED", (unsigned)returnMode,
+                toggleHomeTitle ? 1 : 0);
+#endif
+}
+
+void drawUsbEggScreen() {
+  if (usbEggRotating) {
+    uint8_t frame = (uint8_t)(((uint32_t)(millis() - usbEggFrameStart) /
+                               USB_ICON_FRAME_MS) % USB_ICON_FRAME_COUNT);
+    memcpy_P(display.getBuffer(), USB_ICON_FRAMES[frame], USB_ICON_BYTES);
+  } else {
+    memcpy_P(display.getBuffer(), USB_ICON_CROSSED, USB_ICON_BYTES);
+  }
+}
+
+void handleUsbEggKey(char key) {
+  if (key != '*') return;
+  UiMode back = usbEggReturnMode;
+  if (usbEggToggleHomeTitle) {
+    bool hadEgg = eggSonicActive || eggNoneActive;
+    eggSonicActive = false;
+    eggNoneActive = false;
+    homeTitleBadApple = false;
+    homeTitleAlt = false;
+    if (hadEgg) homeTitleUsb = true;
+    else homeTitleUsb = !homeTitleUsb;
+  }
+  setMode(back);
+  uiDirty = true;
+#ifdef WT_RAW_SELFTEST
+  Serial.printf("USB EGG: exit return=%u home=%s codename=%s\n",
+                (unsigned)back, homeHeaderText(), aboutCodenameText());
 #endif
 }
 
@@ -529,7 +655,6 @@ void handleSonicKey(char key) {
 // NONE easter egg: full-screen 8 x 21 random ASCII, 45 ms frames (size 1).
 // ---------------------------------------------------------------------------
 void startNoneEffect() {
-  sonicTitleActive = false;
   noneFrames = 0;
   randomSeed((unsigned long)micros());
   setMode(MODE_NONE);
@@ -555,15 +680,14 @@ void drawNoneEffectScreen() {
 
 void handleNoneKey(char key) {
   if (key != '*') return;
-  homeTitleNone = true;
+  eggNoneActive = true;
   homeTitleAlt = false;
   homeTitleBadApple = false;
-  sonicTitleActive = false;
   setMode(MODE_HOME);
   uiDirty = true;
 #ifdef WT_RAW_SELFTEST
-  Serial.printf("NONE: exit title=NONE frames=%lu\n",
-                (unsigned long)noneFrames);
+  Serial.printf("NONE: exit codename=%s frames=%lu\n",
+                aboutCodenameText(), (unsigned long)noneFrames);
 #endif
 }
 
@@ -596,6 +720,8 @@ void drawUi() {
   } else if (mode == MODE_SONIC) {
     // Art is copied straight into the SSD1306 framebuffer as well.
     drawSonicScreen();
+  } else if (mode == MODE_USB_EGG || mode == MODE_USB_CROSSED) {
+    drawUsbEggScreen();
   } else {
     switch (mode) {
       case MODE_HOME:          drawHomeScreen();          break;
@@ -621,6 +747,11 @@ void drawUi() {
       case MODE_KEYBOARD:      drawKeyboardScreen();      break;
       case MODE_NONE:          drawNoneEffectScreen();    break;
       case MODE_QUESTION:      drawQuestionScreen();      break;
+      case MODE_USB_MODEM_MENU: drawUsbModemMenuScreen(); break;
+      case MODE_USB_MODEM_STATUS: drawUsbModemStatusScreen(); break;
+      case MODE_USB_MODEM_WIFI_SCAN: drawUsbModemWifiScreen(); break;
+      case MODE_USB_MODEM_WIFI_FAIL: drawUsbModemWifiFailScreen(); break;
+      case MODE_USB_MODEM_WIFI_CONNECT: drawUsbModemWifiConnectScreen(); break;
       default:                 drawHomeScreen();          break;
     }
   }
@@ -652,6 +783,9 @@ bool liveScreenActive() {
     case MODE_NONE:
       return true;                          // 45 ms ASCII frames
 
+    case MODE_USB_MODEM_STATUS:
+      return true;                          // USB modem live status (500 ms)
+
     case MODE_HOME:
       return false;                         // static; redraw only on key events
 
@@ -659,7 +793,13 @@ bool liveScreenActive() {
       return headerAnimActive(&aboutAnim);  // one-shot header animation
 
     case MODE_SONIC:
-      return sonicWithRing;                 // ring rotates; '?' is static
+      return sonicWithRing;                 // ring rotates; static art holds
+
+    case MODE_USB_EGG:
+      return usbEggRotating;                // rotating USB frames
+
+    case MODE_USB_CROSSED:
+      return false;                         // static crossed USB
 
     case MODE_WIRELESS_TOOL:
       switch (wtTool) {
@@ -701,6 +841,8 @@ uint32_t uiFrameIntervalMs() {
   if (mode == MODE_NONE) return 45;                        // random ASCII
   if (mode == MODE_ABOUT) return UI_FRAME_ANIM_MS;
   if (mode == MODE_SONIC) return SONIC_RING_MS;
+  if (mode == MODE_USB_EGG) return USB_ICON_FRAME_MS;
+  if (mode == MODE_USB_MODEM_STATUS) return 500;
   if (mode == MODE_WIRELESS_TOOL &&
       (wtTool == WT_JAMMER || wtTool == WT_BEACON_SPAM ||
        wtTool == WT_DEAUTH_ATTACK)) {
@@ -789,6 +931,12 @@ void handleKey(char key) {
     return;
   }
 
+  // USB easter egg / crossed USB: '*' is the only exit.
+  if (mode == MODE_USB_EGG || mode == MODE_USB_CROSSED) {
+    handleUsbEggKey(key);
+    return;
+  }
+
   // NONE live effect: '*' exits and retitles to NONE.
   if (mode == MODE_NONE) {
     handleNoneKey(key);
@@ -847,14 +995,19 @@ void handleKey(char key) {
     case MODE_BROWSER_NO_WIFI: handleBrowserNoWifiKey(key); break;
     case MODE_BROWSER_SETTINGS: handleBrowserSettingsKey(key); break;
     case MODE_WIRELESS_TOOL: handleWirelessToolKey(key);  break;
+    case MODE_USB_MODEM_MENU: handleUsbModemMenuKey(key); break;
+    case MODE_USB_MODEM_STATUS: handleUsbModemStatusKey(key); break;
+    case MODE_USB_MODEM_WIFI_SCAN: handleUsbModemWifiKey(key); break;
+    case MODE_USB_MODEM_WIFI_FAIL: handleUsbModemWifiFailKey(key); break;
+    case MODE_USB_MODEM_WIFI_CONNECT: handleUsbModemWifiConnectKey(key); break;
     case MODE_BAD_APPLE:
       if (key == '*') {
         homeTitleBadApple = !homeTitleBadApple;
         setMode(MODE_HOME);
         uiDirty = true;
 #ifdef WT_RAW_SELFTEST
-        Serial.printf("BAD APPLE: exit, title=%s\n",
-                      homeTitleBadApple ? "BAD APPLE" : "KKOS");
+        Serial.printf("BAD APPLE: exit, title=%s codename=%s\n",
+                      homeHeaderText(), aboutCodenameText());
 #endif
       }
       break;
@@ -901,6 +1054,7 @@ void openHomeItem() {
     case 2: enterBleMenu();     break;
     case 3: enterLedMenu();     break;
     case 4: enterBrowserMenu(); break;
+    case 5: enterUsbModemMenu(); break;
     default: break;
   }
 }
@@ -932,15 +1086,44 @@ bool homeEggFeed(char key) {
   homeNoneLen = 0;
   homeSonicLen = 0;
   homeBadaLen = 0;
-  sonicTitleActive = false;      // any other combo resets codename prefix
+  homeUsbLen = 0;
+  eggSonicActive = false;       // any title combo resets codename to USB
+  eggNoneActive = false;
   homeTitleBadApple = false;
-  homeTitleNone = false;
+  homeTitleUsb = false;
   homeTitleAlt = !homeTitleAlt;
   uiDirty = true;
 #ifdef WT_RAW_SELFTEST
-  Serial.printf("Home title: %s\n", homeTitleAlt ? "KKAZILAEV" : "KKOS");
+  Serial.printf("Home title: %s codename=%s\n", homeHeaderText(),
+                aboutCodenameText());
 #endif
   return true;
+}
+
+// 8-7-2 on the home screen (2 s between presses): USB rotating screen.
+bool homeUsbFeed(char key) {
+  if (key < '0' || key > '9') return false;
+
+  uint32_t now = millis();
+  if ((uint32_t)(now - homeUsbLastMs) > HOME_USB_TIMEOUT_MS) homeUsbLen = 0;
+  homeUsbLastMs = now;
+
+  if (key == HOME_USB_CODE[homeUsbLen]) {
+    homeUsbLen++;
+  } else {
+    homeUsbLen = (key == '8') ? 1 : 0;
+  }
+
+  if (homeUsbLen == 3) {
+    homeUsbLen = 0;
+    homeEggLen = 0;
+    homeNoneLen = 0;
+    homeSonicLen = 0;
+    homeBadaLen = 0;
+    startUsbEgg(MODE_HOME, true, true);
+    return true;
+  }
+  return false;
 }
 
 // 7-6-5 on the home screen: ring animation and SONIC title toggle.
@@ -989,7 +1172,7 @@ bool homeNoneFeed(char key) {
     homeEggLen = 0;
     homeSonicLen = 0;
     homeBadaLen = 0;
-    sonicTitleActive = false;    // 0-1-0-1 resets codename prefix to NONE
+    homeUsbLen = 0;
     startNoneEffect();
     return true;
   }
@@ -1085,8 +1268,10 @@ int homeBadaFeed(char key) {
     homeNoneLen = 0;
     homeEggLen = 0;
     homeSonicLen = 0;
-    sonicTitleActive = false;    // B-A-D-A resets codename prefix to NONE
-    homeTitleNone = false;
+    homeUsbLen = 0;
+    eggSonicActive = false;      // B-A-D-A resets codename to USB
+    eggNoneActive = false;
+    homeTitleUsb = false;
     startBadApple();
     return 1;
   }
@@ -1098,6 +1283,7 @@ void handleHomeKey(char key) {
   if (homeBadaFeed(key) == 1) return;   // B-A-D-A started the animation
   if (homeSonicFeed(key)) return;       // 7-6-5 ring animation
   if (homeNoneFeed(key)) return;        // 0-1-0-1 random ASCII effect
+  if (homeUsbFeed(key)) return;         // 8-7-2 USB rotating screen
   homeEggFeed(key);          // secret title code; never blocks navigation
 
   if (digitNavEvent(key, HOME_COUNT, &homeIndex, &homeDigitNav, millis())) {
@@ -1142,6 +1328,12 @@ void pauseActiveModeForSettings() {
     if (wtTool == WT_BLE_GATT) bleGattDisconnect();
     wirelessRadioOff();
   }
+  if (mode == MODE_USB_MODEM_MENU || mode == MODE_USB_MODEM_STATUS ||
+      mode == MODE_USB_MODEM_WIFI_SCAN || mode == MODE_USB_MODEM_WIFI_FAIL ||
+      mode == MODE_USB_MODEM_WIFI_CONNECT) {
+    usbModemShutdown();
+    settingsReturnMode = MODE_USB_MODEM_MENU;
+  }
 }
 
 void resumePreviousModeFromSettings() {
@@ -1150,7 +1342,11 @@ void resumePreviousModeFromSettings() {
     back = MODE_HOME;
   }
 
-  if (back == MODE_RX) {
+  if (back == MODE_USB_MODEM_MENU || back == MODE_USB_MODEM_STATUS ||
+      back == MODE_USB_MODEM_WIFI_SCAN || back == MODE_USB_MODEM_WIFI_FAIL ||
+      back == MODE_USB_MODEM_WIFI_CONNECT) {
+    enterUsbModemMenu();
+  } else if (back == MODE_RX) {
     setMode(MODE_RX);
     if (settingsPrevReceiver) startReceiver();
     uiDirty = true;
@@ -1199,6 +1395,7 @@ void handleGlobalSettingsKey() {
 
 void enterFlashMode() {
   stopReceiver();
+  usbModemShutdown();
   wirelessRadioOff();
   showMessage("FLASH MODE", "BOOTLOADER MODE", "Ready for USB flash",
               MODE_HOME, 2000);
@@ -1215,6 +1412,7 @@ void enterFlashMode() {
 
 void rebootFromSettings() {
   stopReceiver();
+  usbModemShutdown();
   wirelessRadioOff();
   showMessage("REBOOT", "Rebooting...", "", MODE_HOME, 2000);
   drawUi();

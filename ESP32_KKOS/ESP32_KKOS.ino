@@ -62,6 +62,13 @@
 #include "esp32-hal-rgb-led.h"
 #endif
 
+#ifdef WT_RAW_SELFTEST
+// Test build only: when the PC is attached to the native USB port, the
+// selftest console and serial keys use USB-Serial/JTAG (USBSerial, GPIO 19/20).
+// Release builds keep Serial on UART0 -> CH343 without this alias.
+#define Serial USBSerial
+#endif
+
 // --- ESP-IDF 4.4 raw frame sanity-check override ----------------------------
 #ifdef WT_RAW_TX
 extern "C" int ieee80211_raw_frame_sanity_check(int iface, void* frame,
@@ -72,9 +79,9 @@ extern "C" int ieee80211_raw_frame_sanity_check(int iface, void* frame,
 #endif
 
 // --- Firmware version -------------------------------------------------------
-#define KKOS_VERSION    "v1.9"
-#define KKOS_CODENAME   "NONE"
-#define KKOS_BUILD_DATE "18.12.2026"
+#define KKOS_VERSION    "v1.10"
+#define KKOS_CODENAME   "USB"
+#define KKOS_BUILD_DATE "26.12.2026"
 #define KKOS_CHIP       "ESP32 S3"
 
 // --- Pins -------------------------------------------------------------------
@@ -177,7 +184,14 @@ enum UiMode : uint8_t {
   MODE_KEYBOARD,
   MODE_SONIC,
   MODE_NONE,
-  MODE_QUESTION
+  MODE_QUESTION,
+  MODE_USB_MODEM_MENU,
+  MODE_USB_MODEM_STATUS,
+  MODE_USB_MODEM_WIFI_SCAN,
+  MODE_USB_MODEM_WIFI_FAIL,
+  MODE_USB_MODEM_WIFI_CONNECT,
+  MODE_USB_EGG,
+  MODE_USB_CROSSED
 };
 
 UiMode mode = MODE_HOME;
@@ -550,7 +564,7 @@ void drawBadAppleScreen();
 void startBadApple();
 int  homeBadaFeed(char key);
 void enterAboutScreen();
-void startSonic(UiMode returnMode, bool withRing);
+void startSonic(UiMode returnMode, bool withRing, bool withQMark = true);
 void sonicToggleTitle();
 bool sonicTitleIsOn();
 void drawSonicScreen();
@@ -560,6 +574,9 @@ void drawNoneEffectScreen();
 void handleNoneKey(char key);
 void startQuestionScreen();
 void drawQuestionScreen();
+void startUsbEgg(UiMode returnMode, bool rotating, bool toggleHomeTitle);
+void drawUsbEggScreen();
+void handleUsbEggKey(char key);
 void enterFlashMode();
 void rebootFromSettings();
 void showMessage(const char* title, const char* line1, const char* line2,
@@ -761,6 +778,24 @@ bool kbdActive();
 void kbdHandleKey(char key);
 void drawKeyboardScreen();
 
+// usb_modem
+void enterUsbModemMenu();
+void usbModemService();
+void usbModemShutdown();
+void usbModemMacRandom();
+void usbModemMacManual(const char* value);
+void usbModemWifiPassword(const char* pass);
+void drawUsbModemMenuScreen();
+void handleUsbModemMenuKey(char key);
+void drawUsbModemStatusScreen();
+void handleUsbModemStatusKey(char key);
+void drawUsbModemWifiScreen();
+void handleUsbModemWifiKey(char key);
+void drawUsbModemWifiFailScreen();
+void handleUsbModemWifiFailKey(char key);
+void drawUsbModemWifiConnectScreen();
+void handleUsbModemWifiConnectKey(char key);
+
 // config
 const char* wtName(uint8_t tool);
 
@@ -804,6 +839,7 @@ void bleGattDisconnect();
 void rawTxSelfTest();
 void stPollSerialKeys();
 void stBrowserTest();
+void stEggModelTest();
 #endif
 
 // ===========================================================================
@@ -842,7 +878,7 @@ uint32_t wtRandom() {
 void randomMac(uint8_t* mac) {
   uint32_t a = wtRandom();
   uint32_t b = wtRandom();
-  mac[0] = (uint8_t)((a & 0xFC) | 0x02);   // locally administered unicast
+  mac[0] = (uint8_t)((a & 0xFE) | 0x02);   // locally administered unicast
   mac[1] = (uint8_t)(a >> 8);
   mac[2] = (uint8_t)(a >> 16);
   mac[3] = (uint8_t)(a >> 24);
@@ -1085,6 +1121,7 @@ void loop() {
   ledService();
   powerbankKeepAliveService();
   browserService();
+  usbModemService();
 
   // 3) Painting: static screens only on change, live screens on a fixed clock.
   uiRenderService();

@@ -148,6 +148,7 @@ void enterFrequencyMode() {
 
 void goHome() {
   stopReceiver();
+  usbModemShutdown();
   homeIndex = 0;
   homeTop = 0;
   homeDigitNav.lastDigit = 0;

@@ -120,7 +120,9 @@ enum KbdPurpose : uint8_t {
   KBD_URL = 0,
   KBD_SEARCH,
   KBD_WIFI_PASS,
-  KBD_CITY
+  KBD_CITY,
+  KBD_USB_MODEM_PASS,
+  KBD_USB_MODEM_MAC
 };
 
 static bool     kbdOn = false;
@@ -286,6 +288,8 @@ static void kbdConfirm() {
   if (purpose == KBD_URL)         browserSubmitUrl(value);
   else if (purpose == KBD_SEARCH) browserSearch(value);
   else if (purpose == KBD_CITY)   browserCitySubmit(value);
+  else if (purpose == KBD_USB_MODEM_PASS) usbModemWifiPassword(value);
+  else if (purpose == KBD_USB_MODEM_MAC)  usbModemMacManual(value);
   else                            browserWifiPassword(value);
 }
 
